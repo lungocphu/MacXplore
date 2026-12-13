@@ -49,6 +49,17 @@ pub struct NetworkDrive {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalDrive {
+    pub name: String,
+    pub path: String,
+    pub device: String,
+    pub filesystem: String,
+    pub is_removable: bool,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LanServer {
     pub name: String,
     pub host: String,
@@ -61,6 +72,28 @@ pub struct NetworkShareInfo {
     pub name: String,
     pub share_type: String,
     pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenWithApp {
+    pub name: String,
+    pub path: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiskSpaceInfo {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub mount_point: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FilePreview {
+    pub kind: String,
+    pub text_snippet: Option<String>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +116,7 @@ pub struct SpecialPaths {
     pub applications: Option<String>,
     pub cloud_drives: Vec<CloudDrive>,
     pub network_drives: Vec<NetworkDrive>,
+    pub external_drives: Vec<ExternalDrive>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,15 +141,7 @@ pub struct FolderStats {
 }
 
 fn expand_path(raw: &str) -> PathBuf {
-    if raw == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(raw)
+    crate::cloud_path::expand_user_path(raw)
 }
 
 fn path_to_string(path: &Path) -> String {
@@ -141,14 +167,7 @@ fn is_entry_hidden(name: &str, link_meta: Option<&Metadata>) -> bool {
 }
 
 fn build_file_entry(path: &Path) -> Result<FileEntry, String> {
-    let link_meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Failed to inspect '{}': {}", path.display(), e))?;
-    // Only follow symlinks with an extra stat call; avoids doubling stat round-trips on LAN/SMB drives.
-    let effective_meta = if link_meta.file_type().is_symlink() {
-        fs::metadata(path).unwrap_or_else(|_| link_meta.clone())
-    } else {
-        link_meta.clone()
-    };
+    let (link_meta, effective_meta) = crate::cloud_path::inspect_entry_metadata(path)?;
 
     let name = path
         .file_name()
@@ -302,6 +321,30 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_mountain_duck_folder(folder_name: &str) -> bool {
+    let lower = folder_name.to_lowercase();
+    lower.contains("mountainduck")
+        || lower.contains("mountain duck")
+        || lower.contains("mountain-duck")
+}
+
+fn format_mountain_duck_name(folder_name: &str) -> String {
+    // Strip common Mountain Duck prefixes such as "MountainDuck-", "Mountain Duck - ", etc.
+    let trimmed = folder_name.trim();
+    for sep in [" - ", "-", "_"] {
+        if let Some((prefix, rest)) = trimmed.split_once(sep) {
+            let p_lower = prefix.to_lowercase();
+            if p_lower.contains("mountain") {
+                let clean = rest.trim();
+                if !clean.is_empty() {
+                    return clean.to_string();
+                }
+            }
+        }
+    }
+    "SMB Network Drive".to_string()
+}
+
 fn infer_cloud_drive_info(folder_name: &str) -> (String, String) {
     let lower = folder_name.to_lowercase();
     if lower.starts_with("googledrive") {
@@ -352,7 +395,7 @@ fn scan_cloud_drives(home: Option<&Path>) -> Vec<CloudDrive> {
         for entry in entries.flatten() {
             let entry_path = entry.path();
             let raw_name = entry.file_name().to_string_lossy().into_owned();
-            if raw_name.starts_with('.') {
+            if raw_name.starts_with('.') || is_mountain_duck_folder(&raw_name) {
                 continue;
             }
             if fs::metadata(&entry_path).map(|m| m.is_dir()).unwrap_or(false) {
@@ -364,6 +407,16 @@ fn scan_cloud_drives(home: Option<&Path>) -> Vec<CloudDrive> {
                 });
             }
         }
+    }
+
+    // Also detect legacy Google Drive Stream mount under /Volumes/GoogleDrive if present.
+    let legacy_gdrive = PathBuf::from("/Volumes/GoogleDrive");
+    if legacy_gdrive.is_dir() && !drives.iter().any(|d| d.provider == "Google Drive") {
+        drives.push(CloudDrive {
+            name: "Google Drive".to_string(),
+            path: path_to_string(&legacy_gdrive),
+            provider: "Google Drive".to_string(),
+        });
     }
 
     // Also detect native macOS iCloud Drive if present and not already included.
@@ -395,16 +448,33 @@ fn read_dir_entries_sync(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>
         return read_zip_dir_entries(&zip_file_path, &inner_dir, show_hidden);
     }
 
-    let dir_path = expand_path(path);
-    if !dir_path.exists() {
-        return Err(format!("Directory does not exist: {}", dir_path.display()));
-    }
-    if !dir_path.is_dir() {
+    let dir_path = crate::cloud_path::resolve_existing_path(path)?;
+    let meta = fs::metadata(&dir_path).map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            format!(
+                "Permission denied accessing '{}' ({}). Grant MXplore access in macOS System Settings → Privacy & Security → Files & Folders (or Full Disk Access).",
+                dir_path.display(),
+                e
+            )
+        } else {
+            format!("Failed to inspect '{}': {}", dir_path.display(), e)
+        }
+    })?;
+    if !meta.is_dir() {
         return Err(format!("Path is not a directory: {}", dir_path.display()));
     }
 
-    let read_dir = fs::read_dir(&dir_path)
-        .map_err(|e| format!("Failed to read directory '{}': {}", dir_path.display(), e))?;
+    let read_dir = fs::read_dir(&dir_path).map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            format!(
+                "Permission denied reading '{}' ({}). Grant MXplore access in macOS System Settings → Privacy & Security → Files & Folders (or Full Disk Access).",
+                dir_path.display(),
+                e
+            )
+        } else {
+            format!("Failed to read directory '{}': {}", dir_path.display(), e)
+        }
+    })?;
 
     let mut entries = Vec::new();
     for entry_res in read_dir {
@@ -434,10 +504,7 @@ pub async fn read_dir_entries(path: String, show_hidden: bool) -> Result<Vec<Fil
 }
 
 fn get_subfolders_sync(path: &str) -> Result<Vec<FileEntry>, String> {
-    let dir_path = expand_path(path);
-    if !dir_path.exists() {
-        return Err(format!("Directory does not exist: {}", dir_path.display()));
-    }
+    let dir_path = crate::cloud_path::resolve_existing_path(path)?;
     if !dir_path.is_dir() {
         return Err(format!("Path is not a directory: {}", dir_path.display()));
     }
@@ -574,6 +641,7 @@ pub fn get_special_paths() -> SpecialPaths {
             .then(|| path_to_string(&applications_path)),
         cloud_drives: scan_cloud_drives(home.as_deref()),
         network_drives: scan_network_drives(),
+        external_drives: scan_external_drives(),
     }
 }
 
@@ -835,7 +903,8 @@ pub fn restore_paths(pairs: Vec<PathPair>) -> Result<Vec<FileEntry>, String> {
 
 #[tauri::command]
 pub fn copy_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<FileEntry>, String> {
-    let dest = expand_path(&dest_dir);
+    let dest = crate::cloud_path::resolve_existing_path(&dest_dir)
+        .unwrap_or_else(|_| expand_path(&dest_dir));
     if !dest.is_dir() {
         return Err(format!(
             "Destination directory does not exist or is not a directory: {}",
@@ -884,7 +953,8 @@ pub fn copy_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<FileEntr
 
 #[tauri::command]
 pub fn move_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<FileEntry>, String> {
-    let dest = expand_path(&dest_dir);
+    let dest = crate::cloud_path::resolve_existing_path(&dest_dir)
+        .unwrap_or_else(|_| expand_path(&dest_dir));
     if !dest.is_dir() {
         return Err(format!(
             "Destination directory does not exist or is not a directory: {}",
@@ -970,7 +1040,7 @@ pub fn move_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<FileEntr
 
 #[tauri::command]
 pub fn open_item(path: String) -> Result<(), String> {
-    let target = expand_path(&path);
+    let target = crate::cloud_path::resolve_existing_path(&path).unwrap_or_else(|_| expand_path(&path));
     if !path_occupied(&target) {
         return Err(format!("Item does not exist: {}", target.display()));
     }
@@ -978,8 +1048,160 @@ pub fn open_item(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn get_open_with_apps(path: String) -> Result<Vec<OpenWithApp>, String> {
+    let target = crate::cloud_path::resolve_existing_path(&path).unwrap_or_else(|_| expand_path(&path));
+    if !path_occupied(&target) {
+        return Err(format!("Item does not exist: {}", target.display()));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSString, NSURL};
+
+        let target_str = path_to_string(&target);
+        let workspace = NSWorkspace::sharedWorkspace();
+        let ns_path = NSString::from_str(&target_str);
+        let file_url = NSURL::fileURLWithPath(&ns_path);
+
+        let default_path = workspace
+            .URLForApplicationToOpenURL(&file_url)
+            .and_then(|u| u.path())
+            .map(|p| p.to_string());
+
+        let urls = workspace.URLsForApplicationsToOpenURL(&file_url);
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+
+        for url in urls.iter() {
+            let Some(ns_app_path) = url.path() else {
+                continue;
+            };
+            let app_path = ns_app_path.to_string();
+            if app_path.is_empty() || !seen.insert(app_path.clone()) {
+                continue;
+            }
+            let p = Path::new(&app_path);
+            let raw_name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| app_path.clone());
+            let name = raw_name
+                .strip_suffix(".app")
+                .unwrap_or(&raw_name)
+                .to_string();
+            let is_default = default_path
+                .as_ref()
+                .map(|d| d == &app_path)
+                .unwrap_or(false);
+
+            apps.push(OpenWithApp {
+                name,
+                path: app_path,
+                is_default,
+            });
+        }
+
+        apps.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        Ok(apps)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub fn open_item_with_app(path: String, app_path: String) -> Result<(), String> {
+    let target = crate::cloud_path::resolve_existing_path(&path).unwrap_or_else(|_| expand_path(&path));
+    if !path_occupied(&target) {
+        return Err(format!("Item does not exist: {}", target.display()));
+    }
+    let target_str = path_to_string(&target);
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("open")
+            .args(["-a", &app_path, &target_str])
+            .status()
+            .map_err(|e| format!("Failed to open '{}' with '{}': {}", target_str, app_path, e))?;
+
+        if !status.success() {
+            return Err(format!("Failed to open '{}' with '{}'", target_str, app_path));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_path;
+        open::that(&target).map_err(|e| format!("Failed to open '{}': {}", target.display(), e))
+    }
+}
+
+#[tauri::command]
+pub async fn choose_app_and_open(path: String) -> Result<Option<String>, String> {
+    let target = crate::cloud_path::resolve_existing_path(&path).unwrap_or_else(|_| expand_path(&path));
+    if !path_occupied(&target) {
+        return Err(format!("Item does not exist: {}", target.display()));
+    }
+    let target_str = path_to_string(&target);
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = tauri::async_runtime::spawn_blocking(move || {
+            Command::new("osascript")
+                .args([
+                    "-e",
+                    "POSIX path of (choose file of type {\"com.apple.application-bundle\"} with prompt \"Choose an application:\" default location (POSIX file \"/Applications\"))",
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("Failed to open application picker: {}", e))?
+        .map_err(|e| format!("Failed to run osascript: {}", e))?;
+
+        if !output.status.success() {
+            // User cancelled the dialog
+            return Ok(None);
+        }
+
+        let chosen = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if chosen.is_empty() {
+            return Ok(None);
+        }
+
+        let status = Command::new("open")
+            .args(["-a", &chosen, &target_str])
+            .status()
+            .map_err(|e| format!("Failed to open '{}' with '{}': {}", target_str, chosen, e))?;
+
+        if !status.success() {
+            return Err(format!("Failed to open '{}' with '{}'", target_str, chosen));
+        }
+
+        Ok(Some(chosen))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target_str;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
 pub fn quicklook_item(path: String) -> Result<(), String> {
-    let target = expand_path(&path);
+    let target = crate::cloud_path::resolve_existing_path(&path).unwrap_or_else(|_| expand_path(&path));
     if !path_occupied(&target) {
         return Err(format!("Item does not exist: {}", target.display()));
     }
@@ -1023,7 +1245,7 @@ pub fn quicklook_item(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn reveal_in_finder(path: String) -> Result<(), String> {
-    let target = expand_path(&path);
+    let target = crate::cloud_path::resolve_existing_path(&path).unwrap_or_else(|_| expand_path(&path));
     if !path_occupied(&target) {
         return Err(format!("Item does not exist: {}", target.display()));
     }
@@ -1038,9 +1260,11 @@ pub fn reveal_in_finder(path: String) -> Result<(), String> {
                 "-e",
                 "on run argv",
                 "-e",
+                "set targetItem to POSIX file (item 1 of argv) as alias",
+                "-e",
                 "tell application \"Finder\"",
                 "-e",
-                "reveal (POSIX file (item 1 of argv))",
+                "reveal targetItem",
                 "-e",
                 "activate",
                 "-e",
@@ -1143,7 +1367,8 @@ pub async fn spotlight_search(
         return Ok(Vec::new());
     }
 
-    let search_dir = expand_path(&dir);
+    let search_dir = crate::cloud_path::resolve_existing_path(&dir)
+        .unwrap_or_else(|_| expand_path(&dir));
     if !search_dir.is_dir() {
         return Err(format!(
             "Search directory does not exist or is not a directory: {}",
@@ -1263,6 +1488,149 @@ fn compute_folder_stats_sync(dir: &Path) -> Result<FolderStats, String> {
         folder_count,
         truncated,
     })
+}
+
+#[tauri::command]
+pub async fn get_disk_space(path: String) -> Result<DiskSpaceInfo, String> {
+    let resolved = crate::cloud_path::resolve_existing_path(&path).unwrap_or_else(|_| expand_path(&path));
+    let target = if resolved.exists() {
+        resolved
+    } else {
+        resolved
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    };
+    let target_str = path_to_string(&target);
+
+    #[cfg(unix)]
+    {
+        let output = tauri::async_runtime::spawn_blocking(move || {
+            Command::new("df").args(["-k", &target_str]).output()
+        })
+        .await
+        .map_err(|e| format!("Failed to query disk space: {}", e))?
+        .map_err(|e| format!("Failed to run df: {}", e))?;
+
+        if !output.status.success() {
+            return Err("Unable to read disk space".to_string());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let data_line = stdout
+            .lines()
+            .skip(1)
+            .find(|line| !line.trim().is_empty())
+            .ok_or_else(|| "Unexpected df output".to_string())?;
+
+        // `df -k` columns on macOS: Filesystem 1024-blocks Used Available Capacity iused ifree %iused Mounted on
+        // Filesystem may contain spaces on some mounts, so parse from the numeric % column backwards/forwards.
+        let tokens: Vec<&str> = data_line.split_whitespace().collect();
+        let pct_idx = tokens
+            .iter()
+            .position(|t| t.ends_with('%'))
+            .ok_or_else(|| "Unable to parse df capacity".to_string())?;
+
+        if pct_idx < 4 {
+            return Err("Unexpected df column layout".to_string());
+        }
+
+        let total_kb: u64 = tokens[pct_idx - 3]
+            .parse()
+            .map_err(|_| "Invalid total blocks".to_string())?;
+        let avail_kb: u64 = tokens[pct_idx - 1]
+            .parse()
+            .map_err(|_| "Invalid available blocks".to_string())?;
+
+        let mount_point = if pct_idx + 4 < tokens.len() {
+            tokens[pct_idx + 4..].join(" ")
+        } else {
+            "/".to_string()
+        };
+
+        let total_bytes = total_kb.saturating_mul(1024);
+        let available_bytes = avail_kb.saturating_mul(1024);
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+
+        Ok(DiskSpaceInfo {
+            total_bytes,
+            available_bytes,
+            used_bytes,
+            mount_point,
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = target_str;
+        Err("Disk space query is only supported on Unix/macOS".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn get_file_preview(path: String) -> Result<FilePreview, String> {
+    let target = crate::cloud_path::resolve_existing_path(&path).unwrap_or_else(|_| expand_path(&path));
+    if !target.is_file() {
+        return Err("Not a regular file".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+
+        const MAX_READ_BYTES: usize = 4096;
+        const MAX_LINES: usize = 10;
+        const MAX_CHARS: usize = 700;
+
+        let mut file = File::open(&target)
+            .map_err(|e| format!("Failed to open '{}': {}", target.display(), e))?;
+        let mut buf = vec![0u8; MAX_READ_BYTES];
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read '{}': {}", target.display(), e))?;
+        buf.truncate(n);
+
+        // Detect binary files by null byte presence
+        if buf.contains(&0) {
+            return Ok(FilePreview {
+                kind: "binary".to_string(),
+                text_snippet: None,
+                truncated: false,
+            });
+        }
+
+        let raw_text = String::from_utf8_lossy(&buf);
+        let mut lines = Vec::new();
+        let mut char_count = 0usize;
+        let mut truncated = n == MAX_READ_BYTES;
+
+        for line in raw_text.lines() {
+            if lines.len() >= MAX_LINES {
+                truncated = true;
+                break;
+            }
+            let remaining = MAX_CHARS.saturating_sub(char_count);
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            if line.chars().count() > remaining {
+                let clipped: String = line.chars().take(remaining).collect();
+                lines.push(clipped);
+                truncated = true;
+                break;
+            }
+            char_count += line.chars().count() + 1;
+            lines.push(line.to_string());
+        }
+
+        Ok(FilePreview {
+            kind: "text".to_string(),
+            text_snippet: Some(lines.join("\n")),
+            truncated,
+        })
+    })
+    .await
+    .map_err(|e| format!("Preview task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -1597,6 +1965,9 @@ fn parse_mount_output(stdout: &str) -> Vec<NetworkDrive> {
 }
 
 fn scan_network_drives() -> Vec<NetworkDrive> {
+    let mut drives = Vec::new();
+    let mut seen_paths = HashSet::new();
+
     #[cfg(target_os = "macos")]
     {
         let output = Command::new("/sbin/mount")
@@ -1606,11 +1977,297 @@ fn scan_network_drives() -> Vec<NetworkDrive> {
         if let Ok(out) = output {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
-                return parse_mount_output(&text);
+                for mut d in parse_mount_output(&text) {
+                    if is_mountain_duck_folder(&d.name) {
+                        d.name = format_mountain_duck_name(&d.name);
+                        d.protocol = "SMB".to_string();
+                    }
+                    seen_paths.insert(d.path.clone());
+                    drives.push(d);
+                }
+            }
+        }
+
+        // Also detect Mountain Duck SMB mounts under ~/Library/CloudStorage
+        if let Some(home_dir) = dirs::home_dir() {
+            let cloud_storage_dir = home_dir.join("Library").join("CloudStorage");
+            if let Ok(entries) = fs::read_dir(&cloud_storage_dir) {
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    let raw_name = entry.file_name().to_string_lossy().into_owned();
+                    if raw_name.starts_with('.') || !is_mountain_duck_folder(&raw_name) {
+                        continue;
+                    }
+                    if fs::metadata(&entry_path).map(|m| m.is_dir()).unwrap_or(false) {
+                        let path_str = path_to_string(&entry_path);
+                        if seen_paths.contains(&path_str) {
+                            continue;
+                        }
+                        seen_paths.insert(path_str.clone());
+                        let display_name = format_mountain_duck_name(&raw_name);
+                        drives.push(NetworkDrive {
+                            name: display_name.clone(),
+                            path: path_str,
+                            protocol: "SMB".to_string(),
+                            remote_url: format!("smb://{}", display_name),
+                            host: display_name,
+                        });
+                    }
+                }
             }
         }
     }
-    Vec::new()
+
+    drives.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    drives
+}
+
+fn filesystem_label_for_external(fs_type: &str) -> String {
+    match fs_type {
+        "exfat" => "ExFAT".to_string(),
+        "msdos" | "vfat" | "fat32" => "FAT32".to_string(),
+        "apfs" => "APFS".to_string(),
+        "hfs" | "hfsplus" => "HFS+".to_string(),
+        "ntfs" | "ufsd_ntfs" | "ntfs-3g" | "tuxera_ntfs" => "NTFS".to_string(),
+        "udf" | "cd9660" => "Optical".to_string(),
+        "ext4" | "ext3" | "ext2" => fs_type.to_uppercase(),
+        other if !other.is_empty() => other.to_uppercase(),
+        _ => "USB".to_string(),
+    }
+}
+
+fn is_ignored_external_fs(fs_type: &str) -> bool {
+    matches!(
+        fs_type,
+        "autofs"
+            | "devfs"
+            | "nullfs"
+            | "devicefs"
+            | "synthesized"
+            | "lifs"
+            | "mtmfs"
+            | "vmhgfs"
+    )
+}
+
+fn parse_external_mounts(stdout: &str) -> Vec<(String, String, String, String)> {
+    let mut results = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Format: `<device> on <mount_point> (<fs_type>, <opt1>, ...)`
+        let Some(opts_start) = line.rfind(" (") else {
+            continue;
+        };
+        if !line.ends_with(')') {
+            continue;
+        }
+        let opts_str = &line[opts_start + 2..line.len() - 1];
+        let opts: Vec<String> = opts_str
+            .split(',')
+            .map(|o| o.trim().to_lowercase())
+            .filter(|o| !o.is_empty())
+            .collect();
+        let Some(fs_type) = opts.first() else {
+            continue;
+        };
+
+        // Skip hidden/system volumes (e.g. /Volumes/Recovery), network filesystems, and pseudo filesystems
+        if opts.iter().any(|o| o == "nobrowse") {
+            continue;
+        }
+        if protocol_label_for_fs(fs_type).is_some() || is_ignored_external_fs(fs_type) {
+            continue;
+        }
+
+        let before_opts = &line[..opts_start];
+        let Some(on_idx) = before_opts.rfind(" on ") else {
+            continue;
+        };
+
+        let source = before_opts[..on_idx].trim();
+        let mount_point = before_opts[on_idx + 4..].trim();
+
+        // Only consider direct volumes mounted under /Volumes/<Name> from real block devices
+        let Some(rel_name) = mount_point.strip_prefix("/Volumes/") else {
+            continue;
+        };
+        if rel_name.is_empty() || rel_name.contains('/') {
+            continue;
+        }
+        if !source.starts_with("/dev/") {
+            continue;
+        }
+        // Legacy Google Drive Stream mount is already shown in Cloud Drives
+        if rel_name.eq_ignore_ascii_case("GoogleDrive") {
+            continue;
+        }
+        if seen_paths.contains(mount_point) {
+            continue;
+        }
+        seen_paths.insert(mount_point.to_string());
+
+        let fs_label = filesystem_label_for_external(fs_type);
+        results.push((
+            rel_name.to_string(),
+            mount_point.to_string(),
+            source.to_string(),
+            fs_label,
+        ));
+    }
+
+    results.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    results
+}
+
+fn query_volume_space_sync(mount_point: &str) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        let Ok(output) = Command::new("df")
+            .args(["-k", mount_point])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return (0, 0);
+        };
+        if !output.status.success() {
+            return (0, 0);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(data_line) = stdout
+            .lines()
+            .skip(1)
+            .find(|line| !line.trim().is_empty())
+        else {
+            return (0, 0);
+        };
+        let tokens: Vec<&str> = data_line.split_whitespace().collect();
+        let Some(pct_idx) = tokens.iter().position(|t| t.ends_with('%')) else {
+            return (0, 0);
+        };
+        if pct_idx < 4 {
+            return (0, 0);
+        }
+        let total_kb = tokens[pct_idx - 3].parse::<u64>().unwrap_or(0);
+        let avail_kb = tokens[pct_idx - 1].parse::<u64>().unwrap_or(0);
+        return (total_kb.saturating_mul(1024), avail_kb.saturating_mul(1024));
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = mount_point;
+        (0, 0)
+    }
+}
+
+pub fn scan_external_drives() -> Vec<ExternalDrive> {
+    let mut drives = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/sbin/mount")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        if let Ok(out) = output {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for (name, mount_point, device, filesystem) in parse_external_mounts(&text) {
+                    let (total_bytes, available_bytes) = query_volume_space_sync(&mount_point);
+                    drives.push(ExternalDrive {
+                        name,
+                        path: mount_point,
+                        device,
+                        filesystem,
+                        is_removable: true,
+                        total_bytes,
+                        available_bytes,
+                    });
+                }
+            }
+        }
+    }
+
+    drives
+}
+
+#[tauri::command]
+pub async fn get_external_drives() -> Vec<ExternalDrive> {
+    tauri::async_runtime::spawn_blocking(scan_external_drives)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn eject_external_drive(mount_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mounted = scan_external_drives();
+        let target = mounted
+            .iter()
+            .find(|d| d.path == mount_path)
+            .ok_or_else(|| format!("External drive is not mounted: {}", mount_path))?;
+
+        #[cfg(target_os = "macos")]
+        {
+            // Prefer `diskutil eject` so USB flash drives & external disks power down cleanly
+            let eject_out = Command::new("/usr/sbin/diskutil")
+                .args(["eject", &target.path])
+                .output()
+                .map_err(|e| format!("Failed to eject '{}': {}", target.name, e))?;
+
+            if eject_out.status.success() {
+                return Ok(());
+            }
+
+            // Fallback to `diskutil unmount` (e.g., single partition on a multi-volume disk)
+            let unmount_out = Command::new("/usr/sbin/diskutil")
+                .args(["unmount", &target.path])
+                .output()
+                .map_err(|e| format!("Failed to unmount '{}': {}", target.name, e))?;
+
+            if unmount_out.status.success() {
+                return Ok(());
+            }
+
+            // Final fallback to /sbin/umount
+            let fallback = Command::new("/sbin/umount")
+                .arg(&target.path)
+                .output()
+                .map_err(|e| format!("Failed to unmount '{}': {}", target.name, e))?;
+
+            if fallback.status.success() {
+                return Ok(());
+            }
+
+            let err_msg = String::from_utf8_lossy(&eject_out.stderr).trim().to_string();
+            let unmount_err = String::from_utf8_lossy(&unmount_out.stderr)
+                .trim()
+                .to_string();
+            Err(if !err_msg.is_empty() {
+                err_msg
+            } else if !unmount_err.is_empty() {
+                unmount_err
+            } else {
+                format!(
+                    "Could not eject '{}' (a file or app may still be using it)",
+                    target.name
+                )
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = target;
+            Err("Ejecting external drives is supported on macOS only".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Eject task failed: {}", e))?
 }
 
 fn normalize_network_url(
@@ -2876,6 +3533,36 @@ afp_abc123@nas.local/TimeMachine on /Volumes/TimeMachine (afpfs, nodev, nosuid, 
         let afp = drives.iter().find(|d| d.name == "TimeMachine").unwrap();
         assert_eq!(afp.protocol, "AFP");
         assert_eq!(afp.host, "nas.local");
+    }
+
+    #[test]
+    fn parses_macos_mount_output_for_usb_and_external_drives() {
+        let sample = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk3s3 on /Volumes/Recovery (apfs, local, journaled, nobrowse)
+/dev/disk4s1 on /Volumes/UExtension (exfat, local, nodev, nosuid, noowners, noatime, fskit)
+/dev/disk5s1 on /Volumes/My USB Drive (msdos, local, nodev, nosuid, noowners)
+/dev/disk6s2 on /Volumes/BackupSSD (apfs, local, nodev, nosuid, journaled)
+//alice@192.168.1.50/Shared on /Volumes/Shared (smbfs, nodev, nosuid, mounted by alice)
+/dev/disk7s1 on /Volumes/GoogleDrive (apfs, local, nodev, nosuid)
+";
+        let mounts = parse_external_mounts(sample);
+        assert_eq!(mounts.len(), 3);
+
+        assert_eq!(mounts[0].0, "BackupSSD");
+        assert_eq!(mounts[0].1, "/Volumes/BackupSSD");
+        assert_eq!(mounts[0].2, "/dev/disk6s2");
+        assert_eq!(mounts[0].3, "APFS");
+
+        assert_eq!(mounts[1].0, "My USB Drive");
+        assert_eq!(mounts[1].1, "/Volumes/My USB Drive");
+        assert_eq!(mounts[1].2, "/dev/disk5s1");
+        assert_eq!(mounts[1].3, "FAT32");
+
+        assert_eq!(mounts[2].0, "UExtension");
+        assert_eq!(mounts[2].1, "/Volumes/UExtension");
+        assert_eq!(mounts[2].2, "/dev/disk4s1");
+        assert_eq!(mounts[2].3, "ExFAT");
     }
 
     #[test]

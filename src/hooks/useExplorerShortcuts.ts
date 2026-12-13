@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { getVisibleEntries } from "../lib/format";
+import { getInteractiveEntries } from "../lib/format";
 import {
   getActivePaneSnapshot,
   selectActiveTab,
@@ -203,19 +203,21 @@ export function useExplorerShortcuts() {
         !mod &&
         !e.altKey
       ) {
-        const visible = activePane.spotlightActive
-          ? getVisibleEntries(
-              activePane.spotlightResults,
-              "",
-              state.sortField,
-              state.sortDirection
-            )
-          : getVisibleEntries(
-              activePane.entries,
-              activePane.searchQuery,
-              state.sortField,
-              state.sortDirection
-            );
+        const isSearchActive =
+          activePane.spotlightActive ||
+          activePane.searchQuery.trim().length > 0;
+        const visible = getInteractiveEntries(
+          activePane.spotlightActive
+            ? activePane.spotlightResults
+            : activePane.entries,
+          activePane.spotlightActive ? "" : activePane.searchQuery,
+          state.sortField,
+          state.sortDirection,
+          state.groupBy,
+          state.collapsedGroups,
+          activePane.focusedGroupId,
+          isSearchActive
+        );
         if (visible.length === 0) return;
 
         e.preventDefault();
@@ -240,12 +242,14 @@ export function useExplorerShortcuts() {
         return;
       }
 
-      // Escape: Close context menu, clear selection, or exit Spotlight search
+      // Escape: Close context menu, clear selection, exit focused group, or exit Spotlight search
       if (e.key === "Escape") {
         if (state.contextMenu) {
           state.closeContextMenu();
         } else if (activePane.selectedPaths.length > 0) {
           state.clearSelection();
+        } else if (activePane.focusedGroupId !== null) {
+          state.setFocusedGroup(null, activePane.paneId);
         } else if (activePane.spotlightActive) {
           state.clearSpotlightSearch();
         }

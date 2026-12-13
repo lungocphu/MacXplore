@@ -37,6 +37,19 @@ export interface NetworkDrive {
 }
 
 /**
+ * Represents a mounted USB flash drive, SD card, or external disk under /Volumes.
+ */
+export interface ExternalDrive {
+  name: string;
+  path: string;
+  device: string;
+  filesystem: string;
+  is_removable: boolean;
+  total_bytes: number;
+  available_bytes: number;
+}
+
+/**
  * Represents a LAN server discovered via macOS Bonjour / mDNS.
  */
 export interface LanServer {
@@ -76,6 +89,7 @@ export interface SpecialPaths {
   applications: string | null;
   cloud_drives: CloudDrive[];
   network_drives: NetworkDrive[];
+  external_drives: ExternalDrive[];
 }
 
 export interface TrashedItem {
@@ -94,6 +108,25 @@ export interface FolderStats {
   file_count: number;
   folder_count: number;
   truncated: boolean;
+}
+
+export interface DiskSpaceInfo {
+  total_bytes: number;
+  available_bytes: number;
+  used_bytes: number;
+  mount_point: string;
+}
+
+export interface FilePreview {
+  kind: "text" | "binary" | string;
+  text_snippet: string | null;
+  truncated: boolean;
+}
+
+export interface OpenWithApp {
+  name: string;
+  path: string;
+  is_default: boolean;
 }
 
 /**
@@ -190,6 +223,30 @@ export async function openItem(path: string): Promise<void> {
 }
 
 /**
+ * Lists macOS applications registered to open the specified file.
+ */
+export async function getOpenWithApps(path: string): Promise<OpenWithApp[]> {
+  return invoke<OpenWithApp[]>("get_open_with_apps", { path });
+}
+
+/**
+ * Opens a file with a specific macOS application bundle path.
+ */
+export async function openItemWithApp(
+  path: string,
+  appPath: string
+): Promise<void> {
+  return invoke<void>("open_item_with_app", { path, appPath });
+}
+
+/**
+ * Opens a native macOS application picker and opens the file with the selected app.
+ */
+export async function chooseAppAndOpen(path: string): Promise<string | null> {
+  return invoke<string | null>("choose_app_and_open", { path });
+}
+
+/**
  * Opens macOS QuickLook preview (qlmanage -p) for the specified path.
  */
 export async function quicklookItem(path: string): Promise<void> {
@@ -222,6 +279,20 @@ export async function spotlightSearch(
 }
 
 /**
+ * Queries total, available, and used disk space for the volume containing `path`.
+ */
+export async function getDiskSpace(path: string): Promise<DiskSpaceInfo> {
+  return invoke<DiskSpaceInfo>("get_disk_space", { path });
+}
+
+/**
+ * Reads a lightweight text snippet preview for a file (returns kind="binary" if binary).
+ */
+export async function getFilePreview(path: string): Promise<FilePreview> {
+  return invoke<FilePreview>("get_file_preview", { path });
+}
+
+/**
  * Calculates total recursive size and item counts for a directory (bounded for speed).
  */
 export async function getFolderStats(path: string): Promise<FolderStats> {
@@ -243,6 +314,20 @@ export async function getImageThumbnail(
  */
 export async function getNetworkDrives(): Promise<NetworkDrive[]> {
   return invoke<NetworkDrive[]>("get_network_drives");
+}
+
+/**
+ * Scans currently mounted USB / external drives under /Volumes.
+ */
+export async function getExternalDrives(): Promise<ExternalDrive[]> {
+  return invoke<ExternalDrive[]>("get_external_drives");
+}
+
+/**
+ * Safely ejects / unmounts a mounted USB or external drive.
+ */
+export async function ejectExternalDrive(mountPath: string): Promise<void> {
+  return invoke<void>("eject_external_drive", { mountPath });
 }
 
 /**
@@ -405,6 +490,11 @@ export interface MacOsIntegrationStatus {
   quick_action_installed: boolean;
   quick_action_path: string;
   bundle_id: string;
+  finder_sync_bundle_id: string;
+  finder_sync_bundled: boolean;
+  finder_sync_appex_path: string | null;
+  finder_sync_registered: boolean;
+  finder_sync_enabled: boolean;
 }
 
 export interface RevealTarget {
@@ -412,6 +502,7 @@ export interface RevealTarget {
   select_path: string | null;
   name: string;
   is_dir: boolean;
+  target_pane?: "left" | "right" | null;
 }
 
 export interface DownloadCompletedEvent {
@@ -445,6 +536,17 @@ export async function getDragPointerState(): Promise<DragPointerState | null> {
  */
 export async function startNativeDrag(paths: string[]): Promise<void> {
   return invoke<void>("start_native_drag", { paths });
+}
+
+/**
+ * Registers the directories currently open in a window ("main" or "cabinet")
+ * for native real-time macOS FSEvents watching.
+ */
+export async function watchDirectories(
+  owner: "main" | "cabinet",
+  paths: string[]
+): Promise<void> {
+  return invoke<void>("watch_directories", { owner, paths });
 }
 
 /**
@@ -488,6 +590,29 @@ export async function getMacosIntegrationStatus(): Promise<MacOsIntegrationStatu
 }
 
 /**
+ * Registers and enables (or disables) the bundled Swift Finder Sync Extension via macOS pluginkit.
+ */
+export async function setFinderSyncEnabled(
+  enabled: boolean
+): Promise<MacOsIntegrationStatus> {
+  return invoke<MacOsIntegrationStatus>("set_finder_sync_enabled", { enabled });
+}
+
+/**
+ * Opens macOS System Settings directly to Extensions -> Finder Extensions.
+ */
+export async function openFinderExtensionsSettings(): Promise<void> {
+  return invoke<void>("open_finder_extensions_settings");
+}
+
+/**
+ * Opens macOS System Settings -> Privacy & Security (Full Disk Access / Files & Folders).
+ */
+export async function openPrivacySettings(): Promise<void> {
+  return invoke<void>("open_privacy_settings");
+}
+
+/**
  * Enables or disables macOS global NSFileViewer redirection ("Show in Finder" -> MXplore).
  */
 export async function setDefaultFileViewer(
@@ -524,13 +649,20 @@ export const tauriApi = {
   copyItems,
   moveItems,
   openItem,
+  getOpenWithApps,
+  openItemWithApp,
+  chooseAppAndOpen,
   quicklookItem,
   revealInFinder,
   openInTerminal,
   spotlightSearch,
+  getDiskSpace,
+  getFilePreview,
   getFolderStats,
   getImageThumbnail,
   getNetworkDrives,
+  getExternalDrives,
+  ejectExternalDrive,
   connectNetworkDrive,
   disconnectNetworkDrive,
   listSmbShares,
@@ -549,7 +681,11 @@ export const tauriApi = {
   isOptionKeyDown,
   getDragPointerState,
   startNativeDrag,
+  watchDirectories,
   getMacosIntegrationStatus,
+  setFinderSyncEnabled,
+  openFinderExtensionsSettings,
+  openPrivacySettings,
   setDefaultFileViewer,
   installShowInMxploreService,
   uninstallShowInMxploreService,

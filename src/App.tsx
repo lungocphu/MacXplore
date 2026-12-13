@@ -30,6 +30,7 @@ import {
 import {
   tauriApi,
   type DownloadCompletedEvent,
+  type ExternalDrive,
   type RevealTarget,
 } from "./lib/tauriApi";
 import {
@@ -140,6 +141,11 @@ export function App() {
 
   const dualPane = useExplorerStore((s) => s.dualPane);
   const activePane = useExplorerStore((s) => s.activePane);
+  const leftCurrentPath = useExplorerStore((s) => {
+    const tab = s.tabs.find((t) => t.id === s.activeTabId) ?? s.tabs[0];
+    return tab?.currentPath ?? "";
+  });
+  const rightCurrentPath = useExplorerStore((s) => s.rightPane.currentPath);
   const dualPaneSplitRatio = useExplorerStore((s) => s.dualPaneSplitRatio);
   const setDualPaneSplitRatio = useExplorerStore(
     (s) => s.setDualPaneSplitRatio
@@ -179,6 +185,8 @@ export function App() {
     let unlistenReveal: (() => void) | null = null;
     let unlistenModal: (() => void) | null = null;
     let unlistenDownload: (() => void) | null = null;
+    let unlistenFinderInbox: (() => void) | null = null;
+    let unlistenVolumes: (() => void) | null = null;
 
     void listen<string>("mxplore:navigate", (event) => {
       if (typeof event.payload === "string" && event.payload.trim()) {
@@ -209,7 +217,7 @@ export function App() {
         if (!payload?.path) return;
 
         const state = useExplorerStore.getState();
-        void state.refreshPathIfOpen(payload.directory);
+        void state.refreshPathIfOpen(payload.directory, { silent: true });
 
         if (state.downloadNotificationsEnabled) {
           state.setRecentDownloadNotice(payload);
@@ -226,17 +234,148 @@ export function App() {
       unlistenDownload = fn;
     });
 
+    void listen<{
+      count: number;
+      directory: string;
+      firstPath?: string | null;
+    }>("mxplore:finder-inbox-copied", (event) => {
+      const payload = event.payload;
+      if (!payload) return;
+      const state = useExplorerStore.getState();
+      if (payload.directory) {
+        void state.refreshPathIfOpen(payload.directory, { silent: true });
+      }
+      state.showToast(
+        `Copied ${payload.count} ${
+          payload.count === 1 ? "item" : "items"
+        } from Finder to MXplore Inbox`,
+        "info"
+      );
+    }).then((fn) => {
+      unlistenFinderInbox = fn;
+    });
+
+    void listen<ExternalDrive[]>("mxplore:volumes-changed", (event) => {
+      const drives = Array.isArray(event.payload) ? event.payload : [];
+      useExplorerStore
+        .getState()
+        .setExternalDrives(drives, { notifyChanges: true });
+    }).then((fn) => {
+      unlistenVolumes = fn;
+    });
+
     return () => {
       unlistenNav?.();
       unlistenReveal?.();
       unlistenModal?.();
       unlistenDownload?.();
+      unlistenFinderInbox?.();
+      unlistenVolumes?.();
       if (downloadTimerRef.current) {
         clearTimeout(downloadTimerRef.current);
         downloadTimerRef.current = null;
       }
     };
   }, [navigateTo, revealTargetInPane, openIntegrationModal]);
+
+  // Keep native macOS FSEvents watcher synchronized with currently visible pane directories
+  useEffect(() => {
+    const watched: string[] = [];
+    if (leftCurrentPath && !isZipVirtualPath(leftCurrentPath)) {
+      watched.push(leftCurrentPath);
+    }
+    if (
+      dualPane &&
+      rightCurrentPath &&
+      !isZipVirtualPath(rightCurrentPath) &&
+      !watched.includes(rightCurrentPath)
+    ) {
+      watched.push(rightCurrentPath);
+    }
+    void tauriApi.watchDirectories("main", watched).catch(() => {
+      // Ignore if running outside Tauri
+    });
+  }, [leftCurrentPath, rightCurrentPath, dualPane]);
+
+  useEffect(() => {
+    return () => {
+      void tauriApi.watchDirectories("main", []).catch(() => {});
+    };
+  }, []);
+
+  // Auto-refresh open directories on native macOS FSEvents changes & window focus
+  useEffect(() => {
+    let unlistenFs: (() => void) | null = null;
+    let unlistenFocus: (() => void) | null = null;
+    const lastRefreshAt = new Map<string, number>();
+    const trailingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    let lastFocusRefreshAt = 0;
+
+    const triggerDirRefresh = (dir: string) => {
+      const now = Date.now();
+      const prev = lastRefreshAt.get(dir) ?? 0;
+      const elapsed = now - prev;
+
+      if (elapsed >= 140) {
+        const pending = trailingTimers.get(dir);
+        if (pending) {
+          clearTimeout(pending);
+          trailingTimers.delete(dir);
+        }
+        lastRefreshAt.set(dir, now);
+        void useExplorerStore
+          .getState()
+          .refreshPathIfOpen(dir, { silent: true });
+      } else if (!trailingTimers.has(dir)) {
+        const timer = setTimeout(() => {
+          trailingTimers.delete(dir);
+          lastRefreshAt.set(dir, Date.now());
+          void useExplorerStore
+            .getState()
+            .refreshPathIfOpen(dir, { silent: true });
+        }, 150 - elapsed);
+        trailingTimers.set(dir, timer);
+      }
+    };
+
+    const triggerFocusRefresh = () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshAt < 250) return;
+      lastFocusRefreshAt = now;
+      const state = useExplorerStore.getState();
+      void state.refreshAllPanes({ silent: true });
+      void state.refreshExternalDrives();
+    };
+
+    void listen<string[]>("mxplore:fs-changed", (event) => {
+      const changedDirs = Array.isArray(event.payload) ? event.payload : [];
+      for (const dir of changedDirs) {
+        if (typeof dir === "string" && dir.trim()) {
+          triggerDirRefresh(dir);
+        }
+      }
+    }).then((fn) => {
+      unlistenFs = fn;
+    });
+
+    void listen("mxplore:window-focused", () => {
+      triggerFocusRefresh();
+    }).then((fn) => {
+      unlistenFocus = fn;
+    });
+
+    window.addEventListener("focus", triggerFocusRefresh);
+
+    return () => {
+      unlistenFs?.();
+      unlistenFocus?.();
+      window.removeEventListener("focus", triggerFocusRefresh);
+      for (const timer of trailingTimers.values()) {
+        clearTimeout(timer);
+      }
+      trailingTimers.clear();
+    };
+  }, []);
 
   // Refresh source folders when a native drag-out to Finder/Desktop/another app finishes
   useEffect(() => {

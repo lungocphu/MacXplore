@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, FileArchive, Folder, HardDrive, Network } from "lucide-react";
+import { ChevronRight, FileArchive, Folder, HardDrive, Network, Usb } from "lucide-react";
 import {
+  findExternalDriveForPath,
   findNetworkDriveForPath,
   useExplorerStore,
   usePane,
@@ -19,6 +20,7 @@ export function AddressBar({
 }: AddressBarProps) {
   const pane = usePane(paneId);
   const networkDrives = useExplorerStore((s) => s.networkDrives);
+  const externalDrives = useExplorerStore((s) => s.externalDrives);
   const dropTargetFolder = useExplorerStore((s) => s.dropTargetFolder);
   const dropCopyMode = useExplorerStore((s) => s.dropCopyMode);
   const navigateTo = useExplorerStore((s) => s.navigateTo);
@@ -26,6 +28,10 @@ export function AddressBar({
   const activeNetworkDrive = findNetworkDriveForPath(
     pane.currentPath,
     networkDrives
+  );
+  const activeExternalDrive = findExternalDriveForPath(
+    pane.currentPath,
+    externalDrives
   );
   const isInZip = isZipVirtualPath(pane.currentPath);
 
@@ -97,6 +103,11 @@ export function AddressBar({
             size={compact ? 13 : 14}
             className="shrink-0 text-teal-600 dark:text-teal-400"
           />
+        ) : activeExternalDrive ? (
+          <Usb
+            size={compact ? 13 : 14}
+            className="shrink-0 text-orange-600 dark:text-orange-400"
+          />
         ) : (
           <Folder
             size={compact ? 13 : 14}
@@ -141,6 +152,11 @@ export function AddressBar({
             <Network
               size={compact ? 13 : 14}
               className="text-teal-600 dark:text-teal-400"
+            />
+          ) : activeExternalDrive ? (
+            <Usb
+              size={compact ? 13 : 14}
+              className="text-orange-600 dark:text-orange-400"
             />
           ) : pane.currentPath === "/" ? (
             <HardDrive

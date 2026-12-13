@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>MXplore needs access to removable volumes so you can browse, copy, move, and manage files on USB drives, SD cards, and external disks.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>MXplore needs access to your Downloads folder to display, watch, and reveal downloaded files.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>MXplore needs permission to control Apple Finder so "Show in Finder" can reveal and select files directly in Finder.</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

@@ -7,6 +7,8 @@ import {
   ExternalLink,
   FolderOpen,
   Loader2,
+  Puzzle,
+  Settings,
   Sparkles,
   X,
 } from "lucide-react";
@@ -37,7 +39,7 @@ export function SystemIntegrationModal() {
   const showToast = useExplorerStore((s) => s.showToast);
 
   const [busyKey, setBusyKey] = useState<
-    "viewer" | "service" | null
+    "finderSync" | "viewer" | "service" | null
   >(null);
 
   useEffect(() => {
@@ -57,6 +59,35 @@ export function SystemIntegrationModal() {
 
   const isDefaultViewer = status?.is_default_file_viewer ?? false;
   const quickActionInstalled = status?.quick_action_installed ?? false;
+  const finderSyncBundled = status?.finder_sync_bundled ?? false;
+  const finderSyncRegistered = status?.finder_sync_registered ?? false;
+  const finderSyncEnabled = status?.finder_sync_enabled ?? false;
+
+  const handleToggleFinderSync = async () => {
+    setBusyKey("finderSync");
+    try {
+      const next = await tauriApi.setFinderSyncEnabled(!finderSyncEnabled);
+      setMacosIntegrationStatus(next);
+      showToast(
+        next.finder_sync_enabled
+          ? "Finder Sync Extension enabled! Right-click any item in Finder or check Finder's Toolbar."
+          : "Finder Sync Extension disabled.",
+        "info"
+      );
+    } catch (err) {
+      showToast(String(err), "error");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleOpenFinderSettings = async () => {
+    try {
+      await tauriApi.openFinderExtensionsSettings();
+    } catch (err) {
+      showToast(`Could not open System Settings: ${String(err)}`, "error");
+    }
+  };
 
   const handleToggleDefaultViewer = async () => {
     setBusyKey("viewer");
@@ -114,7 +145,7 @@ export function SystemIntegrationModal() {
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
     >
-      <div className="flex w-full max-w-[540px] flex-col overflow-hidden rounded-[12px] border border-black/[0.12] bg-white text-[#1a1a1a] shadow-[0_24px_64px_rgba(0,0,0,0.28)] dark:border-white/[0.12] dark:bg-[#252525] dark:text-[#f3f3f3]">
+      <div className="flex max-h-[90vh] w-full max-w-[580px] flex-col overflow-hidden rounded-[12px] border border-black/[0.12] bg-white text-[#1a1a1a] shadow-[0_24px_64px_rgba(0,0,0,0.28)] dark:border-white/[0.12] dark:bg-[#252525] dark:text-[#f3f3f3]">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-black/[0.08] bg-[#f6f8fb] px-4 py-3 dark:border-white/[0.08] dark:bg-[#2c2c2c]">
           <div className="flex items-center gap-2.5">
@@ -141,7 +172,93 @@ export function SystemIntegrationModal() {
         </div>
 
         {/* Body */}
-        <div className="space-y-3 p-4">
+        <div className="space-y-3 overflow-y-auto p-4">
+          {/* Option 0: Native Finder Sync Extension (Toolbar + Top-Level Context Menu) */}
+          <div className="rounded-[9px] border border-[#0067c0]/25 bg-[#f4f8fd] p-3.5 dark:border-[#60cdff]/25 dark:bg-[#232b34]">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <Puzzle
+                  size={17}
+                  className="mt-0.5 shrink-0 text-[#0067c0] dark:text-[#60cdff]"
+                />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-semibold">
+                      Finder Sync Extension (Toolbar &amp; Context Menu)
+                    </span>
+                    {finderSyncEnabled ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 size={11} />
+                        Enabled
+                      </span>
+                    ) : finderSyncBundled || finderSyncRegistered ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                        Disabled
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-black/[0.07] px-2 py-0.5 text-[10.5px] font-medium text-neutral-600 dark:bg-white/[0.1] dark:text-neutral-300">
+                        Needs App Bundle
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[12px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+                    Embeds a native <strong>MXplore button in Finder&rsquo;s Toolbar</strong>{" "}
+                    and top-level Finder right-click actions (
+                    <em>Open in MXplore</em>, <em>Open in Dual Pane</em>,{" "}
+                    <em>Copy to MXplore Inbox</em>) via macOS{" "}
+                    <code className="rounded bg-black/[0.06] px-1 py-0.5 text-[11px] dark:bg-white/[0.08]">
+                      pluginkit
+                    </code>
+                    .
+                  </p>
+                  {!finderSyncBundled && !finderSyncRegistered && (
+                    <p className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+                      Bundle with{" "}
+                      <code className="rounded bg-black/[0.06] px-1 py-0.5 text-[10.5px] dark:bg-white/[0.08]">
+                        npm run build:macos
+                      </code>{" "}
+                      so{" "}
+                      <code className="rounded bg-black/[0.06] px-1 py-0.5 text-[10.5px] dark:bg-white/[0.08]">
+                        MXploreFinderSync.appex
+                      </code>{" "}
+                      is embedded in{" "}
+                      <code className="rounded bg-black/[0.06] px-1 py-0.5 text-[10.5px] dark:bg-white/[0.08]">
+                        MXplore.app/Contents/PlugIns
+                      </code>
+                      .
+                    </p>
+                  )}
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenFinderSettings()}
+                      className="inline-flex items-center gap-1 rounded-[5px] border border-black/[0.1] bg-white/80 px-2 py-1 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-white dark:border-white/[0.12] dark:bg-[#2f3842] dark:text-neutral-200 dark:hover:bg-[#38434f]"
+                    >
+                      <Settings size={11} />
+                      <span>Open Finder Extensions Settings</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleToggleFinderSync()}
+                className={`flex h-[30px] shrink-0 items-center gap-1.5 rounded-[6px] px-3 text-[12px] font-medium transition-colors disabled:opacity-50 ${
+                  finderSyncEnabled
+                    ? "border border-black/[0.12] bg-white text-[#1f1f1f] hover:bg-red-50 hover:text-red-600 dark:border-white/[0.12] dark:bg-[#353535] dark:text-[#ececec] dark:hover:bg-red-500/15 dark:hover:text-red-300"
+                    : "bg-[#0067c0] text-white hover:bg-[#005aa8] dark:bg-[#60cdff] dark:text-[#121212] dark:hover:bg-[#7ad5ff]"
+                }`}
+              >
+                {busyKey === "finderSync" && (
+                  <Loader2 size={13} className="animate-spin" />
+                )}
+                <span>{finderSyncEnabled ? "Disable" : "Enable"}</span>
+              </button>
+            </div>
+          </div>
+
           {/* Option 1: macOS Quick Action / Services ("Show in MXplore") */}
           <div className="rounded-[9px] border border-black/[0.08] bg-[#fafbfd] p-3.5 dark:border-white/[0.08] dark:bg-[#2b2b2b]">
             <div className="flex items-start justify-between gap-3">

@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   ArrowUp,
   Check,
-  Cloud,
   Download,
   Eye,
   FileText,
@@ -51,7 +50,7 @@ import {
   savePinnedFolders,
   type PinnedCabinetFolder,
 } from "../lib/cabinetStorage";
-import { FileIcon } from "./FileIcon";
+import { CloudDriveIcon, FileIcon } from "./FileIcon";
 
 interface QuickTab {
   id: string;
@@ -146,14 +145,33 @@ export function QuickCabinet() {
   }, []);
 
   const loadFolder = useCallback(
-    async (targetPath: string, pushHistory = false) => {
+    async (targetPath: string, pushHistory = false, silent = false) => {
       if (!targetPath) return;
-      setIsLoading(true);
-      setError(null);
-      setClassifyEntryPath(null);
+      if (!silent) {
+        setIsLoading(true);
+        setError(null);
+        setClassifyEntryPath(null);
+      }
       try {
         const list = await tauriApi.readDirEntries(targetPath, false);
-        setEntries(list);
+        setEntries((prev) => {
+          if (
+            silent &&
+            prev.length === list.length &&
+            prev.every(
+              (a, idx) =>
+                a.path === list[idx].path &&
+                a.name === list[idx].name &&
+                a.size === list[idx].size &&
+                a.modified_timestamp === list[idx].modified_timestamp &&
+                a.is_dir === list[idx].is_dir
+            )
+          ) {
+            return prev;
+          }
+          return list;
+        });
+        setError(null);
         setCurrentPath((prev) => {
           if (pushHistory && prev && prev !== targetPath) {
             setHistory((h) => [...h, prev]);
@@ -164,10 +182,14 @@ export function QuickCabinet() {
           setInboxCount(list.length);
         }
       } catch (err) {
-        setEntries([]);
-        setError(String(err));
+        if (!silent) {
+          setEntries([]);
+          setError(String(err));
+        }
       } finally {
-        setIsLoading(false);
+        if (!silent) {
+          setIsLoading(false);
+        }
       }
     },
     []
@@ -198,6 +220,20 @@ export function QuickCabinet() {
     void initCabinet();
   }, [initCabinet]);
 
+  // Keep native FSEvents watcher active for Quick Cabinet's current folder & Inbox
+  useEffect(() => {
+    const watched: string[] = [];
+    if (currentPath) watched.push(currentPath);
+    if (inboxPath && !watched.includes(inboxPath)) watched.push(inboxPath);
+    void tauriApi.watchDirectories("cabinet", watched).catch(() => {});
+  }, [currentPath, inboxPath]);
+
+  useEffect(() => {
+    return () => {
+      void tauriApi.watchDirectories("cabinet", []).catch(() => {});
+    };
+  }, []);
+
   // Listen to Tauri events (popover shown / cross-window sync) & native OS file Drag-and-Drop
   useEffect(() => {
     let unlistenShown: (() => void) | null = null;
@@ -205,16 +241,41 @@ export function QuickCabinet() {
     let unlistenDrag: (() => void) | null = null;
     let unlistenDragEnded: (() => void) | null = null;
     let unlistenDownload: (() => void) | null = null;
+    let unlistenFs: (() => void) | null = null;
+    let unlistenFocus: (() => void) | null = null;
 
     const setup = async () => {
       unlistenShown = await listen("mxplore:cabinet-shown", () => {
         setPinnedFolders(loadPinnedFolders());
         const target = currentPathRef.current;
         if (target) {
-          void loadFolder(target, false);
+          void loadFolder(target, false, true);
         }
         if (inboxPathRef.current) {
           void refreshInboxBadge(inboxPathRef.current);
+        }
+      });
+
+      unlistenFocus = await listen("mxplore:window-focused", () => {
+        const target = currentPathRef.current;
+        if (target) {
+          void loadFolder(target, false, true);
+        }
+        if (inboxPathRef.current) {
+          void refreshInboxBadge(inboxPathRef.current);
+        }
+      });
+
+      unlistenFs = await listen<string[]>("mxplore:fs-changed", (event) => {
+        const dirs = Array.isArray(event.payload) ? event.payload : [];
+        if (dirs.length === 0) return;
+        const curr = currentPathRef.current;
+        const inbox = inboxPathRef.current;
+        if (curr && dirs.some((d) => normalizePath(d) === normalizePath(curr))) {
+          void loadFolder(curr, false, true);
+        }
+        if (inbox && dirs.some((d) => normalizePath(d) === normalizePath(inbox))) {
+          void refreshInboxBadge(inbox);
         }
       });
 
@@ -328,6 +389,8 @@ export function QuickCabinet() {
       unlistenDrag?.();
       unlistenDragEnded?.();
       unlistenDownload?.();
+      unlistenFs?.();
+      unlistenFocus?.();
     };
   }, [flashNotice, loadFolder, refreshInboxBadge]);
 
@@ -656,9 +719,7 @@ export function QuickCabinet() {
       );
     }
     if (tab.kind === "cloud") {
-      return (
-        <Cloud size={14} className="shrink-0 text-sky-500 dark:text-sky-400" />
-      );
+      return <CloudDriveIcon name={tab.label} size={14} />;
     }
     return (
       <Folder

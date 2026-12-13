@@ -1,10 +1,12 @@
 import { useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Folder, Loader2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Loader2 } from "lucide-react";
 import { tauriApi, type FileEntry } from "../lib/tauriApi";
 import {
   useActivePane,
   useExplorerStore,
 } from "../store/useExplorerStore";
+import { FolderSvgIcon } from "./FileIcon";
+import { loadFolderColors, resolveFolderColor } from "../lib/folderColors";
 
 interface TreeNodeProps {
   name: string;
@@ -123,9 +125,9 @@ export function TreeNode({
 
         <span className="flex shrink-0 items-center">
           {icon ?? (
-            <Folder
+            <FolderSvgIcon
               size={15}
-              className="fill-amber-400/90 text-amber-500 dark:fill-amber-400/85 dark:text-amber-300"
+              color={resolveFolderColor(loadFolderColors()[path])}
             />
           )}
         </span>

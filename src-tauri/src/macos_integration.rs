@@ -7,6 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 pub const BUNDLE_ID: &str = "com.mxplore.explorer";
+pub const FINDER_SYNC_BUNDLE_ID: &str = "com.mxplore.explorer.FinderSync";
+const FINDER_SYNC_APPEX_NAME: &str = "MXploreFinderSync.appex";
 const SERVICE_WORKFLOW_NAME: &str = "Show in MXplore.workflow";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +17,11 @@ pub struct MacOsIntegrationStatus {
     pub quick_action_installed: bool,
     pub quick_action_path: String,
     pub bundle_id: String,
+    pub finder_sync_bundle_id: String,
+    pub finder_sync_bundled: bool,
+    pub finder_sync_appex_path: Option<String>,
+    pub finder_sync_registered: bool,
+    pub finder_sync_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +30,23 @@ pub struct RevealTarget {
     pub select_path: Option<String>,
     pub name: String,
     pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pane: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncomingAction {
+    Reveal {
+        path: String,
+        prefer_select_dir: bool,
+    },
+    DualPane {
+        path: String,
+    },
+    CopyToInbox {
+        paths: Vec<String>,
+    },
+    Focus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,28 +116,67 @@ pub fn is_incomplete_download_name(name: &str) -> bool {
     false
 }
 
-/// Parses an incoming macOS `RunEvent::Opened` URL (`file://` or `mxplore://reveal?path=...`)
-/// into `(filesystem_path, prefer_select_dir)`.
-pub fn parse_incoming_url(url: &tauri::Url) -> Option<(String, bool)> {
+/// Parses an incoming macOS `RunEvent::Opened` URL (`file://` or `mxplore://<action>?path=...`)
+/// into a structured `IncomingAction`.
+pub fn parse_incoming_action(url: &tauri::Url) -> Option<IncomingAction> {
     match url.scheme() {
         "file" => {
             let path = url.to_file_path().ok()?;
-            Some((clean_path_string(&path), false))
+            Some(IncomingAction::Reveal {
+                path: clean_path_string(&path),
+                prefer_select_dir: false,
+            })
         }
         "mxplore" => {
-            let mut path_param: Option<String> = None;
-            for (k, v) in url.query_pairs() {
-                if k == "path" && !v.trim().is_empty() {
-                    path_param = Some(v.into_owned());
-                    break;
+            let paths: Vec<String> = url
+                .query_pairs()
+                .filter_map(|(k, v)| {
+                    if k == "path" && !v.trim().is_empty() {
+                        Some(v.into_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let host = url.host_str().unwrap_or("reveal").to_ascii_lowercase();
+            match host.as_str() {
+                "focus" => Some(IncomingAction::Focus),
+                "inbox" => {
+                    if paths.is_empty() {
+                        None
+                    } else {
+                        Some(IncomingAction::CopyToInbox { paths })
+                    }
                 }
+                "dual" => paths
+                    .into_iter()
+                    .next()
+                    .map(|path| IncomingAction::DualPane { path }),
+                "open" => paths.into_iter().next().map(|path| IncomingAction::Reveal {
+                    path,
+                    prefer_select_dir: false,
+                }),
+                _ => paths.into_iter().next().map(|path| IncomingAction::Reveal {
+                    path,
+                    prefer_select_dir: true,
+                }),
             }
-            let raw_path = path_param?;
-            let host = url.host_str().unwrap_or("reveal");
-            let prefer_select_dir = !host.eq_ignore_ascii_case("open");
-            Some((raw_path, prefer_select_dir))
         }
         _ => None,
+    }
+}
+
+/// Parses an incoming macOS `RunEvent::Opened` URL (`file://` or `mxplore://reveal?path=...`)
+/// into `(filesystem_path, prefer_select_dir)`.
+#[cfg(test)]
+pub fn parse_incoming_url(url: &tauri::Url) -> Option<(String, bool)> {
+    match parse_incoming_action(url)? {
+        IncomingAction::Reveal {
+            path,
+            prefer_select_dir,
+        } => Some((path, prefer_select_dir)),
+        IncomingAction::DualPane { path } => Some((path, false)),
+        IncomingAction::CopyToInbox { .. } | IncomingAction::Focus => None,
     }
 }
 
@@ -122,9 +185,10 @@ pub fn resolve_reveal_target(
     raw_path: &str,
     prefer_select_dir: bool,
 ) -> Result<RevealTarget, String> {
-    let target = expand_tilde(raw_path);
+    let target = crate::cloud_path::resolve_existing_path(raw_path)
+        .unwrap_or_else(|_| expand_tilde(raw_path));
     let meta = fs::symlink_metadata(&target)
-        .map_err(|_| format!("Item does not exist: {}", target.display()))?;
+        .map_err(|e| format!("Item does not exist ({}): {}", e, target.display()))?;
 
     let is_dir = if meta.file_type().is_symlink() {
         fs::metadata(&target).map(|m| m.is_dir()).unwrap_or(false)
@@ -154,6 +218,7 @@ pub fn resolve_reveal_target(
             select_path: Some(target_str),
             name,
             is_dir,
+            target_pane: None,
         });
     }
 
@@ -166,6 +231,7 @@ pub fn resolve_reveal_target(
                     select_path: Some(target_str),
                     name,
                     is_dir: true,
+                    target_pane: None,
                 });
             }
         }
@@ -176,6 +242,7 @@ pub fn resolve_reveal_target(
         select_path: None,
         name,
         is_dir: true,
+        target_pane: None,
     })
 }
 
@@ -207,22 +274,220 @@ pub fn is_mxplore_default_file_viewer() -> bool {
     }
 }
 
+pub fn find_finder_sync_appex() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        // Running inside MXplore.app/Contents/MacOS/macxplore
+        if let Some(contents_dir) = exe.parent().and_then(|p| p.parent()) {
+            candidates.push(contents_dir.join("PlugIns").join(FINDER_SYNC_APPEX_NAME));
+        }
+        // Running via `tauri dev` from src-tauri/target/debug/macxplore
+        if let Some(target_dir) = exe.parent().and_then(|p| p.parent()) {
+            candidates.push(
+                target_dir
+                    .join("release")
+                    .join("bundle")
+                    .join("macos")
+                    .join("MXplore.app")
+                    .join("Contents")
+                    .join("PlugIns")
+                    .join(FINDER_SYNC_APPEX_NAME),
+            );
+        }
+    }
+
+    candidates.push(
+        PathBuf::from("/Applications/MXplore.app/Contents/PlugIns").join(FINDER_SYNC_APPEX_NAME),
+    );
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(
+            home.join("Applications")
+                .join("MXplore.app")
+                .join("Contents")
+                .join("PlugIns")
+                .join(FINDER_SYNC_APPEX_NAME),
+        );
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.join("Contents").join("Info.plist").is_file())
+}
+
+pub fn parse_pluginkit_status(stdout: &str, bundle_id: &str) -> (bool, bool) {
+    let mut registered = false;
+    let mut enabled = false;
+    for raw_line in stdout.lines() {
+        if !raw_line.contains(bundle_id) {
+            continue;
+        }
+        registered = true;
+        if raw_line.trim_start().starts_with('+') {
+            enabled = true;
+        }
+    }
+    (registered, enabled)
+}
+
+fn query_finder_sync_pluginkit_status() -> (bool, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = Command::new("pluginkit")
+            .args(["-m", "-i", FINDER_SYNC_BUNDLE_ID])
+            .output()
+        else {
+            return (false, false);
+        };
+        if !output.status.success() {
+            return (false, false);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_pluginkit_status(&stdout, FINDER_SYNC_BUNDLE_ID)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (false, false)
+    }
+}
+
 pub fn get_status() -> MacOsIntegrationStatus {
     let workflow_path = quick_action_workflow_path();
     let plist_path = workflow_path.join("Contents").join("Info.plist");
     let quick_action_installed = plist_path.is_file();
+
+    let appex_path = find_finder_sync_appex();
+    let (finder_sync_registered, finder_sync_enabled) = query_finder_sync_pluginkit_status();
 
     MacOsIntegrationStatus {
         is_default_file_viewer: is_mxplore_default_file_viewer(),
         quick_action_installed,
         quick_action_path: clean_path_string(&workflow_path),
         bundle_id: BUNDLE_ID.to_string(),
+        finder_sync_bundle_id: FINDER_SYNC_BUNDLE_ID.to_string(),
+        finder_sync_bundled: appex_path.is_some(),
+        finder_sync_appex_path: appex_path.as_deref().map(clean_path_string),
+        finder_sync_registered,
+        finder_sync_enabled,
     }
 }
 
 #[tauri::command]
 pub fn get_macos_integration_status() -> MacOsIntegrationStatus {
     get_status()
+}
+
+#[tauri::command]
+pub fn set_finder_sync_enabled(enabled: bool) -> Result<MacOsIntegrationStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if enabled {
+            let appex = find_finder_sync_appex();
+            if let Some(ref appex_path) = appex {
+                let add_out = Command::new("pluginkit")
+                    .arg("-a")
+                    .arg(appex_path)
+                    .output()
+                    .map_err(|e| format!("Failed to invoke pluginkit -a: {}", e))?;
+                if !add_out.status.success() {
+                    let stderr = String::from_utf8_lossy(&add_out.stderr);
+                    return Err(format!(
+                        "Could not register Finder extension: {}",
+                        stderr.trim()
+                    ));
+                }
+            } else {
+                let (registered, _) = query_finder_sync_pluginkit_status();
+                if !registered {
+                    return Err(
+                        "MXploreFinderSync.appex was not found inside MXplore.app. Run `npm run build:macos` first to bundle the Finder Sync Extension."
+                            .to_string(),
+                    );
+                }
+            }
+
+            let use_out = Command::new("pluginkit")
+                .args(["-e", "use", "-i", FINDER_SYNC_BUNDLE_ID])
+                .output()
+                .map_err(|e| format!("Failed to invoke pluginkit -e use: {}", e))?;
+            if !use_out.status.success() {
+                let stderr = String::from_utf8_lossy(&use_out.stderr);
+                return Err(format!(
+                    "Could not enable Finder extension: {}",
+                    stderr.trim()
+                ));
+            }
+        } else {
+            let ignore_out = Command::new("pluginkit")
+                .args(["-e", "ignore", "-i", FINDER_SYNC_BUNDLE_ID])
+                .output()
+                .map_err(|e| format!("Failed to invoke pluginkit -e ignore: {}", e))?;
+            if !ignore_out.status.success() {
+                let stderr = String::from_utf8_lossy(&ignore_out.stderr);
+                return Err(format!(
+                    "Could not disable Finder extension: {}",
+                    stderr.trim()
+                ));
+            }
+        }
+
+        Ok(get_status())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = enabled;
+        Err("Finder Sync Extension is only available on macOS.".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn open_finder_extensions_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let primary = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.FinderSync")
+            .status();
+        if primary.map(|s| s.success()).unwrap_or(false) {
+            return Ok(());
+        }
+        let fallback = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.ExtensionsPreferences")
+            .status()
+            .map_err(|e| format!("Failed to open System Settings: {}", e))?;
+        if !fallback.success() {
+            return Err("Could not open macOS Extensions settings.".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Finder Extension settings are only available on macOS.".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn open_privacy_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let primary = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            .status();
+        if primary.map(|s| s.success()).unwrap_or(false) {
+            return Ok(());
+        }
+        let fallback = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")
+            .status()
+            .map_err(|e| format!("Failed to open Privacy Settings: {}", e))?;
+        if !fallback.success() {
+            return Err("Could not open macOS Privacy & Security settings.".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Privacy settings shortcut is only available on macOS.".to_string())
+    }
 }
 
 #[tauri::command]
@@ -715,6 +980,64 @@ mod tests {
         assert_eq!(
             parse_incoming_url(&open_url),
             Some(("/Users/test/Downloads".to_string(), false))
+        );
+
+        let dual_url =
+            tauri::Url::parse("mxplore://dual?path=%2FUsers%2Ftest%2FProjects").unwrap();
+        assert_eq!(
+            parse_incoming_action(&dual_url),
+            Some(IncomingAction::DualPane {
+                path: "/Users/test/Projects".to_string()
+            })
+        );
+
+        let inbox_url = tauri::Url::parse(
+            "mxplore://inbox?path=%2FUsers%2Ftest%2Fa.pdf&path=%2FUsers%2Ftest%2Fb.png",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_incoming_action(&inbox_url),
+            Some(IncomingAction::CopyToInbox {
+                paths: vec![
+                    "/Users/test/a.pdf".to_string(),
+                    "/Users/test/b.png".to_string()
+                ]
+            })
+        );
+
+        let focus_url = tauri::Url::parse("mxplore://focus").unwrap();
+        assert_eq!(
+            parse_incoming_action(&focus_url),
+            Some(IncomingAction::Focus)
+        );
+    }
+
+    #[test]
+    fn parses_pluginkit_registration_and_enabled_state() {
+        assert_eq!(
+            parse_pluginkit_status(
+                "+    com.mxplore.explorer.FinderSync(0.1.1)\n",
+                FINDER_SYNC_BUNDLE_ID
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            parse_pluginkit_status(
+                "-    com.mxplore.explorer.FinderSync(0.1.1)\n",
+                FINDER_SYNC_BUNDLE_ID
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            parse_pluginkit_status(
+                "     com.mxplore.explorer.FinderSync(0.1.1)\n",
+                FINDER_SYNC_BUNDLE_ID
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            parse_pluginkit_status("", FINDER_SYNC_BUNDLE_ID),
+            (false, false)
         );
     }
 

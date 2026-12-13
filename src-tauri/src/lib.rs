@@ -1,3 +1,5 @@
+mod cloud_path;
+mod dir_watcher;
 mod fs_commands;
 mod macos_integration;
 mod native_drag;
@@ -102,12 +104,14 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-fn dispatch_reveal_to_main(
+fn dispatch_reveal_to_main_in_pane(
     app: &AppHandle,
     raw_path: &str,
     prefer_select_dir: bool,
+    target_pane: Option<&str>,
 ) -> Result<macos_integration::RevealTarget, String> {
-    let target = macos_integration::resolve_reveal_target(raw_path, prefer_select_dir)?;
+    let mut target = macos_integration::resolve_reveal_target(raw_path, prefer_select_dir)?;
+    target.target_pane = target_pane.map(str::to_string);
     show_main_window(app);
 
     let ready = app
@@ -124,6 +128,50 @@ fn dispatch_reveal_to_main(
     }
 
     Ok(target)
+}
+
+fn dispatch_reveal_to_main(
+    app: &AppHandle,
+    raw_path: &str,
+    prefer_select_dir: bool,
+) -> Result<macos_integration::RevealTarget, String> {
+    dispatch_reveal_to_main_in_pane(app, raw_path, prefer_select_dir, None)
+}
+
+fn dispatch_incoming_action(app: &AppHandle, action: macos_integration::IncomingAction) -> bool {
+    match action {
+        macos_integration::IncomingAction::Reveal {
+            path,
+            prefer_select_dir,
+        } => dispatch_reveal_to_main(app, &path, prefer_select_dir).is_ok(),
+        macos_integration::IncomingAction::DualPane { path } => {
+            dispatch_reveal_to_main_in_pane(app, &path, false, Some("right")).is_ok()
+        }
+        macos_integration::IncomingAction::CopyToInbox { paths } => {
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                if let Ok(inbox_dir) = fs_commands::get_or_create_inbox_dir(None) {
+                    if let Ok(copied) = fs_commands::copy_items(paths, inbox_dir.clone()) {
+                        let first_copied = copied.first().map(|e| e.path.clone());
+                        let _ = handle.emit("mxplore:sync-cabinet", ());
+                        let _ = handle.emit(
+                            "mxplore:finder-inbox-copied",
+                            serde_json::json!({
+                                "count": copied.len(),
+                                "directory": inbox_dir,
+                                "firstPath": first_copied,
+                            }),
+                        );
+                    }
+                }
+            });
+            true
+        }
+        macos_integration::IncomingAction::Focus => {
+            show_main_window(app);
+            true
+        }
+    }
 }
 
 #[tauri::command]
@@ -217,6 +265,36 @@ async fn start_native_drag(
     native_drag::begin_native_drag(window, app, resolved_paths, copy_only)
 }
 
+fn start_volumes_watcher(app: AppHandle) {
+    std::thread::spawn(move || {
+        let signature = |drives: &[fs_commands::ExternalDrive]| -> Vec<(String, String, String, String)> {
+            drives
+                .iter()
+                .map(|d| {
+                    (
+                        d.path.clone(),
+                        d.name.clone(),
+                        d.device.clone(),
+                        d.filesystem.clone(),
+                    )
+                })
+                .collect()
+        };
+
+        let mut last_sig = signature(&fs_commands::scan_external_drives());
+
+        loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            let current = fs_commands::scan_external_drives();
+            let current_sig = signature(&current);
+            if current_sig != last_sig {
+                last_sig = current_sig;
+                let _ = app.emit("mxplore:volumes-changed", &current);
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -224,31 +302,70 @@ pub fn run() {
         .manage(CabinetPinState(AtomicBool::new(true)))
         .manage(FrontendReadyState(AtomicBool::new(false)))
         .manage(PendingRevealState(Mutex::new(None)))
+        .manage(dir_watcher::DirWatcherState::new())
         .setup(|app| {
             // Check if launched with a file/folder path or mxplore:// URL argument
             for arg in std::env::args().skip(1) {
                 if arg.starts_with('-') {
                     continue;
                 }
-                let parsed = if let Ok(url) = tauri::Url::parse(&arg) {
-                    macos_integration::parse_incoming_url(&url)
+                let action = if let Ok(url) = tauri::Url::parse(&arg) {
+                    macos_integration::parse_incoming_action(&url)
                 } else {
-                    Some((arg, false))
+                    Some(macos_integration::IncomingAction::Reveal {
+                        path: arg,
+                        prefer_select_dir: false,
+                    })
                 };
-                if let Some((raw_path, prefer_select_dir)) = parsed {
-                    if let Ok(target) =
-                        macos_integration::resolve_reveal_target(&raw_path, prefer_select_dir)
-                    {
-                        if let Ok(mut pending) = app.state::<PendingRevealState>().0.lock() {
-                            *pending = Some(target);
+                if let Some(incoming) = action {
+                    match incoming {
+                        macos_integration::IncomingAction::Reveal {
+                            path,
+                            prefer_select_dir,
+                        } => {
+                            if let Ok(target) =
+                                macos_integration::resolve_reveal_target(&path, prefer_select_dir)
+                            {
+                                if let Ok(mut pending) =
+                                    app.state::<PendingRevealState>().0.lock()
+                                {
+                                    *pending = Some(target);
+                                }
+                                break;
+                            }
                         }
-                        break;
+                        macos_integration::IncomingAction::DualPane { path } => {
+                            if let Ok(mut target) =
+                                macos_integration::resolve_reveal_target(&path, false)
+                            {
+                                target.target_pane = Some("right".to_string());
+                                if let Ok(mut pending) =
+                                    app.state::<PendingRevealState>().0.lock()
+                                {
+                                    *pending = Some(target);
+                                }
+                                break;
+                            }
+                        }
+                        macos_integration::IncomingAction::CopyToInbox { paths } => {
+                            dispatch_incoming_action(
+                                app.handle(),
+                                macos_integration::IncomingAction::CopyToInbox { paths },
+                            );
+                            break;
+                        }
+                        macos_integration::IncomingAction::Focus => {
+                            break;
+                        }
                     }
                 }
             }
 
             // Start lightweight ~/Downloads completion watcher ("Show in MXplore" + "Show in Finder")
             macos_integration::start_downloads_watcher(app.handle().clone());
+
+            // Start lightweight /Volumes watcher so plugged/unplugged USB drives appear immediately
+            start_volumes_watcher(app.handle().clone());
 
             // Create hidden floating Quick Cabinet popover window anchored to macOS Menu Bar
             let cabinet = WebviewWindowBuilder::new(
@@ -270,6 +387,11 @@ pub fn run() {
             // When user enables Auto-hide (unpinned), still avoid hiding while dragging a file from Desktop/Finder
             let cabinet_handle = app.handle().clone();
             cabinet.on_window_event(move |event| match event {
+                WindowEvent::Focused(true) => {
+                    if let Some(win) = cabinet_handle.get_webview_window("cabinet") {
+                        let _ = win.emit("mxplore:window-focused", ());
+                    }
+                }
                 WindowEvent::Focused(false) => {
                     let handle = cabinet_handle.clone();
                     std::thread::spawn(move || {
@@ -301,13 +423,19 @@ pub fn run() {
             // Keep app alive in macOS Menu Bar when closing main window (File Cabinet Pro behavior)
             if let Some(main_win) = app.get_webview_window("main") {
                 let main_handle = app.handle().clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::Focused(true) => {
+                        if let Some(win) = main_handle.get_webview_window("main") {
+                            let _ = win.emit("mxplore:window-focused", ());
+                        }
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         if let Some(win) = main_handle.get_webview_window("main") {
                             let _ = win.hide();
                         }
                     }
+                    _ => {}
                 });
             }
 
@@ -422,13 +550,20 @@ pub fn run() {
             fs_commands::copy_items,
             fs_commands::move_items,
             fs_commands::open_item,
+            fs_commands::get_open_with_apps,
+            fs_commands::open_item_with_app,
+            fs_commands::choose_app_and_open,
             fs_commands::quicklook_item,
             fs_commands::reveal_in_finder,
             fs_commands::open_in_terminal,
             fs_commands::spotlight_search,
+            fs_commands::get_disk_space,
+            fs_commands::get_file_preview,
             fs_commands::get_folder_stats,
             fs_commands::get_image_thumbnail,
             fs_commands::get_network_drives,
+            fs_commands::get_external_drives,
+            fs_commands::eject_external_drive,
             fs_commands::connect_network_drive,
             fs_commands::disconnect_network_drive,
             fs_commands::list_smb_shares,
@@ -446,7 +581,11 @@ pub fn run() {
             is_option_key_down,
             get_drag_pointer_state,
             start_native_drag,
+            dir_watcher::watch_directories,
             macos_integration::get_macos_integration_status,
+            macos_integration::set_finder_sync_enabled,
+            macos_integration::open_finder_extensions_settings,
+            macos_integration::open_privacy_settings,
             macos_integration::set_default_file_viewer,
             macos_integration::install_show_in_mxplore_service,
             macos_integration::uninstall_show_in_mxplore_service,
@@ -463,12 +602,8 @@ pub fn run() {
             }
             RunEvent::Opened { urls } => {
                 for url in urls {
-                    if let Some((raw_path, prefer_select_dir)) =
-                        macos_integration::parse_incoming_url(&url)
-                    {
-                        if dispatch_reveal_to_main(app_handle, &raw_path, prefer_select_dir)
-                            .is_ok()
-                        {
+                    if let Some(action) = macos_integration::parse_incoming_action(&url) {
+                        if dispatch_incoming_action(app_handle, action) {
                             break;
                         }
                     }

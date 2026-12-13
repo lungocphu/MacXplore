@@ -1,20 +1,28 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Columns2,
   FileArchive,
   Grid2x2,
+  HardDrive,
   LayoutGrid,
   LayoutList,
   List,
   Network,
+  Usb,
 } from "lucide-react";
 import {
+  findExternalDriveForPath,
   findNetworkDriveForPath,
   useActivePane,
   useExplorerStore,
   type ViewMode,
 } from "../store/useExplorerStore";
-import { formatFileSize, isZipVirtualPath } from "../lib/format";
+import { tauriApi, type DiskSpaceInfo } from "../lib/tauriApi";
+import {
+  formatFileSize,
+  isZipVirtualPath,
+  splitZipVirtualPath,
+} from "../lib/format";
 
 const QUICK_VIEWS: Array<{
   mode: ViewMode;
@@ -35,6 +43,7 @@ export function StatusBar() {
   const activePane = useActivePane();
   const dualPane = useExplorerStore((s) => s.dualPane);
   const networkDrives = useExplorerStore((s) => s.networkDrives);
+  const externalDrives = useExplorerStore((s) => s.externalDrives);
   const viewMode = useExplorerStore((s) => s.viewMode);
   const showHidden = useExplorerStore((s) => s.showHidden);
   const clipboard = useExplorerStore((s) => s.clipboard);
@@ -44,7 +53,35 @@ export function StatusBar() {
     activePane.currentPath,
     networkDrives
   );
+  const activeUsbDrive = findExternalDriveForPath(
+    activePane.currentPath,
+    externalDrives
+  );
   const isInZip = isZipVirtualPath(activePane.currentPath);
+  const [diskSpace, setDiskSpace] = useState<DiskSpaceInfo | null>(null);
+
+  useEffect(() => {
+    const zipInfo = splitZipVirtualPath(activePane.currentPath);
+    const targetPath = zipInfo ? zipInfo.zipPath : activePane.currentPath;
+    if (!targetPath) {
+      setDiskSpace(null);
+      return;
+    }
+
+    let cancelled = false;
+    void tauriApi
+      .getDiskSpace(targetPath)
+      .then((info) => {
+        if (!cancelled) setDiskSpace(info);
+      })
+      .catch(() => {
+        if (!cancelled) setDiskSpace(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activePane.currentPath, activePane.entries.length]);
 
   const sourceEntries = activePane.spotlightActive
     ? activePane.spotlightResults
@@ -125,6 +162,21 @@ export function StatusBar() {
           </>
         )}
 
+        {activeUsbDrive && (
+          <>
+            <span
+              title={`${activeUsbDrive.device} (${activeUsbDrive.path})`}
+              className="flex items-center gap-1 font-medium text-orange-700 dark:text-orange-400"
+            >
+              <Usb size={11} />
+              <span>
+                USB &bull; {activeUsbDrive.filesystem} ({activeUsbDrive.name})
+              </span>
+            </span>
+            <span className="h-3 w-[1px] bg-black/[0.14] dark:bg-white/[0.14]" />
+          </>
+        )}
+
         <span>
           {visibleCount} {visibleCount === 1 ? "item" : "items"}
         </span>
@@ -160,9 +212,45 @@ export function StatusBar() {
         )}
       </div>
 
-      {/* Bottom-right Windows 11 quick view switcher */}
-      <div className="flex items-center gap-0.5">
-        {QUICK_VIEWS.map((item) => (
+      {/* Bottom-right Disk Space + Windows 11 quick view switcher */}
+      <div className="flex items-center gap-2.5">
+        {diskSpace && diskSpace.total_bytes > 0 && (() => {
+          const usedPct = Math.min(
+            100,
+            Math.max(
+              0,
+              Math.round((diskSpace.used_bytes / diskSpace.total_bytes) * 100)
+            )
+          );
+          const barColor =
+            usedPct >= 92
+              ? "bg-red-500 dark:bg-red-400"
+              : usedPct >= 80
+                ? "bg-amber-500 dark:bg-amber-400"
+                : "bg-[#0067c0] dark:bg-[#60cdff]";
+          return (
+            <div
+              title={`Volume (${diskSpace.mount_point})\nUsed: ${formatFileSize(diskSpace.used_bytes)} (${usedPct}%)\nFree: ${formatFileSize(diskSpace.available_bytes)}\nTotal: ${formatFileSize(diskSpace.total_bytes)}`}
+              className="hidden items-center gap-1.5 sm:flex"
+            >
+              <HardDrive size={11} className="shrink-0 opacity-75" />
+              <span className="tabular-nums">
+                {formatFileSize(diskSpace.available_bytes)} free of{" "}
+                {formatFileSize(diskSpace.total_bytes)}
+              </span>
+              <div className="h-[5px] w-12 overflow-hidden rounded-full bg-black/[0.12] dark:bg-white/[0.14]">
+                <div
+                  style={{ width: `${usedPct}%` }}
+                  className={`h-full rounded-full ${barColor}`}
+                />
+              </div>
+              <span className="h-3 w-[1px] bg-black/[0.14] dark:bg-white/[0.14]" />
+            </div>
+          );
+        })()}
+
+        <div className="flex items-center gap-0.5">
+          {QUICK_VIEWS.map((item) => (
           <button
             key={item.mode}
             type="button"
@@ -178,6 +266,7 @@ export function StatusBar() {
             {item.icon}
           </button>
         ))}
+        </div>
       </div>
     </footer>
   );

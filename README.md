@@ -7,20 +7,20 @@
 <p align="center">
   <strong>Windows 11 File Explorer UI &amp; productivity meets native macOS Finder power.</strong><br/>
   Built with Tauri v2, Rust, React 19, TypeScript, Tailwind CSS v4, and Zustand.<br/>
-  <sub>Latest Release: <a href="https://github.com/lungocphu/MacXplore/releases/tag/v0.1.1"><strong>v0.1.1</strong></a></sub>
+  <sub>Latest Release: <a href="https://github.com/lungocphu/MacXplore/releases/tag/v0.1.2"><strong>v0.1.2</strong></a></sub>
 </p>
 
 ---
 
-## What's New in v0.1.1
+## What's New in v0.1.2
 
-- **"Show in MXplore" for Completed Downloads:** Live background watcher on `~/Downloads` ignores in-progress browser downloads (`.crdownload`, `.download`, `.part`, `.tmp`) and pops up a non-intrusive banner offering both **Show in MXplore** (opens parent folder, selects & scrolls directly to the file) and **Show in Finder**, while automatically refreshing open `~/Downloads` tabs.
-- **1-Click macOS Integration Dialog (`macOS` button on Command Bar & Menu Bar Tray):**
-  - **macOS Quick Action (`Show in MXplore`):** 1-click install/remove of `~/Library/Services/Show in MXplore.workflow` so right-clicking any file/folder in Finder, Desktop, or Downloads offers **Quick Actions / Services → Show in MXplore**.
-  - **Redirect Browser "Show in Finder" → MXplore (`NSFileViewer`):** 1-click toggle (`defaults write -g NSFileViewer -string com.mxplore.explorer`) so clicking "Show in Finder" on completed downloads in Chrome, Safari, Edge, Brave, Firefox, Slack, or Telegram reveals the exact file in MXplore (reversible anytime; MXplore's own "Show in Finder" still opens Apple Finder safely).
-- **Quick Cabinet Reveal Actions:** Every row in Menu Bar Quick Cabinet now includes a dedicated **Show in MXplore** button alongside **Show in Finder**, plus a live completed-download strip.
-- **`mxplore://` URL Scheme & Document Handler:** Registered `CFBundleDocumentTypes` (`public.folder`, `public.item`) and `mxplore://reveal?path=...` in `src-tauri/Info.plist` with warm-start and cold-start reveal handling.
-- **New macOS App Icon:** Refreshed transparent squircle icon with enlarged framing and soft macOS drop shadow across `.icns`, `.ico`, PNGs, and GitHub repository icon.
+- **Native macOS Finder Sync Extension (`MXploreFinderSync.appex`):** Top-level Finder right-click menu & toolbar actions (*Open Folder / Show in MXplore*, *Open in MXplore Dual Pane*, *Copy to MXplore Inbox*), 1-click toggle and System Settings shortcuts in the macOS Integration dialog, plus `npm run build:macos` bundling scripts (`scripts/build-finder-sync.sh`, `scripts/bundle-macos.sh`).
+- **Group By File Type Controls:** Collapse/expand individual or all file type groups, Focus a single group, Group Control Bar, group header context menu, and keyboard navigation.
+- **Real-Time Directory Auto-Refresh (`dir_watcher.rs`):** Native macOS FSEvents watching for open tabs and Quick Cabinet, with lightweight polling fallback for `/Volumes/*` network mounts.
+- **External & USB Drives + Disk Space Info:** Auto-detection of mounted USB/SD/external volumes in the Sidebar with safe 1-click Eject and volume capacity/free space in the Status Bar.
+- **Per-Folder Color Tagging:** 10-color customizable folder palette accessible from the context menu and persisted across views and Sidebar.
+- **"Open With..." Submenu & File Hover Preview:** Registered macOS apps list & native Choose Application picker, plus lightweight text snippet preview alongside recursive folder stats.
+- **Cloud Drive & Unicode Path Resolution (`cloud_path.rs`):** CoreFoundation NFC normalization and macOS bookmark/alias resolution for Google Drive FileProvider, iCloud Drive, OneDrive, and APFS/HFS+ paths.
 
 ---
 
@@ -83,28 +83,31 @@
 
 ```text
 MacXplore/
+├── finder-sync/                      # Swift Finder Sync Extension (MXploreFinderSync.appex)
+├── scripts/                          # macOS app + Finder Sync Extension build/bundle scripts
 ├── src/
 │   ├── App.tsx                       # Main layout, Dual Pane splitter, native Drag & Drop controller
 │   ├── components/
 │   │   ├── AddressBar.tsx            # Breadcrumb & editable path bar (supports UNC & ZIP virtual paths)
 │   │   ├── CommandBar.tsx            # File actions, LAN connect, Split View, Windows 11 View dropdown
-│   │   ├── ContextMenu.tsx           # Right-click menu with Copy To / Move To hover submenus
+│   │   ├── ContextMenu.tsx           # Right-click menu with Copy To / Move To & Open With submenus
 │   │   ├── DestinationModal.tsx      # Copy To / Move To folder tree picker
 │   │   ├── FileIcon.tsx              # File icons (incl. MS 365 PPTX) & cached image thumbnails
 │   │   ├── FilePane.tsx              # Virtualized Details / List / Medium / Large Icons file view
-│   │   ├── FolderHoverPopup.tsx      # Recursive folder size tooltip on hover
+│   │   ├── FolderHoverPopup.tsx      # Recursive folder size & text snippet preview on hover
 │   │   ├── NavigationBar.tsx         # Back/Forward/Up/Refresh, Address Bar & Spotlight search
 │   │   ├── NetworkDriveModal.tsx     # LAN server discovery, SMB share browser & mount manager
 │   │   ├── QuickCabinet.tsx          # macOS Menu Bar floating Inbox & quick-access cabinet
-│   │   ├── Sidebar.tsx               # Quick Access, Pinned Cabinet, Cloud, Network (LAN), This Mac
-│   │   ├── StatusBar.tsx             # Active pane/LAN/ZIP indicators, selection stats, quick view bar
-│   │   ├── SystemIntegrationModal.tsx # 1-click macOS Quick Action, NSFileViewer & Downloads watcher settings
+│   │   ├── Sidebar.tsx               # Quick Access, Pinned Cabinet, Cloud, USB/External, LAN, This Mac
+│   │   ├── StatusBar.tsx             # Active pane/LAN/ZIP indicators, disk space, selection stats
+│   │   ├── SystemIntegrationModal.tsx # 1-click Finder Sync, Quick Action, NSFileViewer & Downloads settings
 │   │   ├── TabBar.tsx                # Draggable overlay titlebar & browser-style tabs
 │   │   └── TreeNode.tsx              # Expandable lazy-loaded folder tree item
 │   ├── hooks/
 │   │   └── useExplorerShortcuts.ts   # Global keyboard shortcut manager
 │   ├── lib/
 │   │   ├── cabinetStorage.ts         # Persistent Quick Cabinet pins & custom Inbox path
+│   │   ├── folderColors.ts           # Per-folder color palette & localStorage persistence
 │   │   ├── format.ts                 # Path normalization, ZIP virtual paths, sorting & formatting
 │   │   └── tauriApi.ts               # Typed IPC wrappers for Rust commands
 │   └── store/
@@ -117,8 +120,10 @@ MacXplore/
     └── src/
         ├── main.rs
         ├── lib.rs                    # App setup, tray icon, Quick Cabinet, RunEvent::Opened, commands
-        ├── fs_commands.rs            # Filesystem, LAN mounts, SMB/Bonjour, ZIP browsing, thumbnails
-        ├── macos_integration.rs      # NSFileViewer, Quick Action Service, Downloads watcher & reveal
+        ├── cloud_path.rs             # CoreFoundation NFC normalization & bookmark/alias path resolution
+        ├── dir_watcher.rs            # Native macOS FSEvents watcher & /Volumes polling fallback
+        ├── fs_commands.rs            # Filesystem, LAN/USB drives, SMB/Bonjour, ZIP browsing, thumbnails
+        ├── macos_integration.rs      # Finder Sync, NSFileViewer, Quick Action Service, Downloads watcher
         └── native_drag.rs            # Native macOS AppKit NSDraggingSession & live cursor bridge
 ```
 
@@ -145,11 +150,15 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 ### Build macOS `.app` and `.dmg`
 ```bash
+# Build .app with embedded MXploreFinderSync.appex Finder Sync Extension:
+npm run build:macos
+
+# Or build standard Tauri .app and .dmg bundles:
 npm run tauri build
 ```
 Built bundles are output to:
 - `src-tauri/target/release/bundle/macos/MXplore.app`
-- `src-tauri/target/release/bundle/dmg/MXplore_0.1.1_aarch64.dmg`
+- `src-tauri/target/release/bundle/dmg/MXplore_0.1.2_aarch64.dmg`
 
 ---
 

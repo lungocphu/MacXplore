@@ -1,6 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  Cloud,
   Download,
   FileArchive,
   FileText,
@@ -10,24 +9,33 @@ import {
   Monitor,
   Network,
   Plus,
+  Usb,
   X,
 } from "lucide-react";
 import { isZipVirtualPath } from "../lib/format";
 import {
+  findExternalDriveForPath,
   findNetworkDriveForPath,
   useExplorerStore,
   type TabItem,
 } from "../store/useExplorerStore";
-import type { NetworkDrive, SpecialPaths } from "../lib/tauriApi";
+import type {
+  ExternalDrive,
+  NetworkDrive,
+  SpecialPaths,
+} from "../lib/tauriApi";
+import { CloudDriveIcon } from "./FileIcon";
 
 function TabIcon({
   path,
   specialPaths,
   networkDrives,
+  externalDrives,
 }: {
   path: string;
   specialPaths: SpecialPaths | null;
   networkDrives: NetworkDrive[];
+  externalDrives: ExternalDrive[];
 }) {
   if (isZipVirtualPath(path)) {
     return (
@@ -42,6 +50,14 @@ function TabIcon({
       <Network
         size={14}
         className="shrink-0 text-teal-600 dark:text-teal-400"
+      />
+    );
+  }
+  if (findExternalDriveForPath(path, externalDrives)) {
+    return (
+      <Usb
+        size={14}
+        className="shrink-0 text-orange-600 dark:text-orange-400"
       />
     );
   }
@@ -82,13 +98,16 @@ function TabIcon({
       />
     );
   }
-  if (
-    specialPaths?.cloud_drives.some(
-      (d) => path === d.path || path.startsWith(`${d.path}/`)
-    )
-  ) {
+  const matchedCloud = specialPaths?.cloud_drives.find(
+    (d) => path === d.path || path.startsWith(`${d.path}/`)
+  );
+  if (matchedCloud) {
     return (
-      <Cloud size={14} className="shrink-0 text-sky-500 dark:text-sky-400" />
+      <CloudDriveIcon
+        provider={matchedCloud.provider}
+        name={matchedCloud.name}
+        size={14}
+      />
     );
   }
   return (
@@ -104,6 +123,7 @@ export function TabBar() {
   const activeTabId = useExplorerStore((s) => s.activeTabId);
   const specialPaths = useExplorerStore((s) => s.specialPaths);
   const networkDrives = useExplorerStore((s) => s.networkDrives);
+  const externalDrives = useExplorerStore((s) => s.externalDrives);
   const dropTargetFolder = useExplorerStore((s) => s.dropTargetFolder);
   const dropCopyMode = useExplorerStore((s) => s.dropCopyMode);
   const addTab = useExplorerStore((s) => s.addTab);
@@ -167,6 +187,7 @@ export function TabBar() {
                   path={tab.currentPath}
                   specialPaths={specialPaths}
                   networkDrives={networkDrives}
+                  externalDrives={externalDrives}
                 />
                 <span className="min-w-0 flex-1 truncate">{tab.title}</span>
                 <button

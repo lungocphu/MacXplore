@@ -1,11 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  AppWindow,
   Check,
   CheckSquare,
+  ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   ClipboardCopy,
   ClipboardPaste,
-  Cloud,
   Columns2,
   Copy,
   Download,
@@ -25,8 +28,12 @@ import {
   LayoutGrid,
   LayoutList,
   List,
+  Loader2,
+  Maximize2,
+  Minimize2,
   Monitor,
   Network,
+  Palette,
   Pencil,
   Pin,
   PinOff,
@@ -37,13 +44,20 @@ import {
   Terminal,
   Trash2,
   Undo2,
+  Usb,
 } from "lucide-react";
-import { tauriApi } from "../lib/tauriApi";
+import { tauriApi, type OpenWithApp } from "../lib/tauriApi";
+import { CloudDriveIcon } from "./FileIcon";
 import {
   isFolderPinnedInStorage,
   loadCustomInboxPath,
   togglePinnedFolderInStorage,
 } from "../lib/cabinetStorage";
+import {
+  FOLDER_COLORS,
+  getFolderColor,
+  setFolderColor,
+} from "../lib/folderColors";
 import {
   isZipFileEntry,
   isZipVirtualPath,
@@ -139,7 +153,7 @@ interface QuickDestination {
   group: "pane" | "quick" | "tab";
 }
 
-type ActiveSubmenuType = TransferMode | "view" | null;
+type ActiveSubmenuType = TransferMode | "view" | "open-with" | "folder-color" | null;
 
 const VIEW_MENU_ITEMS: Array<{
   mode: ViewMode;
@@ -168,8 +182,11 @@ export function ContextMenu() {
 
   const specialPaths = useExplorerStore((s) => s.specialPaths);
   const networkDrives = useExplorerStore((s) => s.networkDrives);
+  const externalDrives = useExplorerStore((s) => s.externalDrives);
   const clipboard = useExplorerStore((s) => s.clipboard);
   const viewMode = useExplorerStore((s) => s.viewMode);
+  const groupBy = useExplorerStore((s) => s.groupBy);
+  const groupViewOverrides = useExplorerStore((s) => s.groupViewOverrides);
   const showHidden = useExplorerStore((s) => s.showHidden);
   const showCheckboxes = useExplorerStore((s) => s.showCheckboxes);
   const undoStack = useExplorerStore((s) => s.undoStack);
@@ -200,6 +217,14 @@ export function ContextMenu() {
   const showToast = useExplorerStore((s) => s.showToast);
   const refresh = useExplorerStore((s) => s.refresh);
   const setViewMode = useExplorerStore((s) => s.setViewMode);
+  const setGroupBy = useExplorerStore((s) => s.setGroupBy);
+  const toggleGroupCollapsed = useExplorerStore((s) => s.toggleGroupCollapsed);
+  const collapseAllGroups = useExplorerStore((s) => s.collapseAllGroups);
+  const expandAllGroups = useExplorerStore((s) => s.expandAllGroups);
+  const expandOnlyGroup = useExplorerStore((s) => s.expandOnlyGroup);
+  const setGroupViewOverride = useExplorerStore((s) => s.setGroupViewOverride);
+  const setFocusedGroup = useExplorerStore((s) => s.setFocusedGroup);
+  const toggleSelectGroup = useExplorerStore((s) => s.toggleSelectGroup);
   const toggleShowHidden = useExplorerStore((s) => s.toggleShowHidden);
   const toggleShowCheckboxes = useExplorerStore((s) => s.toggleShowCheckboxes);
 
@@ -213,14 +238,51 @@ export function ContextMenu() {
   const [activeSubmenu, setActiveSubmenu] = useState<ActiveSubmenuType>(null);
   const [submenuAnchorTop, setSubmenuAnchorTop] = useState(0);
   const [submenuPosition, setSubmenuPosition] = useState({ left: 0, top: 0 });
+  const [openWithApps, setOpenWithApps] = useState<OpenWithApp[]>([]);
+  const [isLoadingOpenWithApps, setIsLoadingOpenWithApps] = useState(false);
 
   // Reset submenu whenever context menu opens/closes or changes position
   useEffect(() => {
     setActiveSubmenu(null);
+    setOpenWithApps([]);
+    setIsLoadingOpenWithApps(false);
     if (closeSubmenuTimerRef.current) {
       clearTimeout(closeSubmenuTimerRef.current);
       closeSubmenuTimerRef.current = null;
     }
+
+    const entry = contextMenu?.targetEntry;
+    const isFileTarget =
+      entry !== null &&
+      entry !== undefined &&
+      !(entry.is_dir && !entry.name.toLowerCase().endsWith(".app")) &&
+      !isZipVirtualPath(entry.path);
+
+    if (!isFileTarget || !entry) return;
+
+    let cancelled = false;
+    setIsLoadingOpenWithApps(true);
+    void tauriApi
+      .getOpenWithApps(entry.path)
+      .then((apps) => {
+        if (!cancelled) {
+          setOpenWithApps(apps);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setOpenWithApps([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingOpenWithApps(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [contextMenu]);
 
   useLayoutEffect(() => {
@@ -361,7 +423,26 @@ export function ContextMenu() {
         quick.push({
           label: drive.name,
           path: drive.path,
-          icon: <Cloud size={14} className="text-sky-500 dark:text-sky-400" />,
+          icon: (
+            <CloudDriveIcon
+              provider={drive.provider}
+              name={drive.name}
+              size={14}
+            />
+          ),
+          group: "quick",
+        });
+      }
+    }
+    for (const drive of externalDrives) {
+      if (!seen.has(drive.path) && drive.path !== activePane.currentPath) {
+        seen.add(drive.path);
+        quick.push({
+          label: `${drive.name} (USB)`,
+          path: drive.path,
+          icon: (
+            <Usb size={14} className="text-orange-600 dark:text-orange-400" />
+          ),
           group: "quick",
         });
       }
@@ -411,6 +492,7 @@ export function ContextMenu() {
     activePane.currentPath,
     activePane.paneId,
     specialPaths,
+    externalDrives,
     networkDrives,
     tabs,
     activeTabId,
@@ -418,7 +500,7 @@ export function ContextMenu() {
 
   if (!contextMenu) return null;
 
-  const { targetEntry, paneId } = contextMenu;
+  const { targetEntry, paneId, targetGroup } = contextMenu;
   const canPaste = clipboard.action !== null && clipboard.paths.length > 0;
   const canRename = activePane.selectedPaths.length === 1;
   const lastUndo = undoStack[undoStack.length - 1];
@@ -649,6 +731,25 @@ export function ContextMenu() {
               onMouseEnter={clearSubmenuImmediately}
               onClick={() => runAndClose(() => openEntry(targetEntry, paneId))}
             />
+            {!isFolderTarget && (
+              <MenuRow
+                icon={<AppWindow size={14} />}
+                label="Open with..."
+                hasSubmenu
+                isSubmenuOpen={activeSubmenu === "open-with"}
+                onMouseEnter={(e) => openSubmenuFor("open-with", e)}
+                onMouseLeave={scheduleSubmenuClose}
+                onClick={() =>
+                  runAndClose(async () => {
+                    try {
+                      await tauriApi.chooseAppAndOpen(targetEntry.path);
+                    } catch (err) {
+                      showToast(`Open with failed: ${String(err)}`, "error");
+                    }
+                  })
+                }
+              />
+            )}
             {(isFolderTarget || isZipTarget) && (
               <MenuRow
                 icon={<FolderPlus size={14} className="text-sky-500" />}
@@ -796,6 +897,22 @@ export function ContextMenu() {
                 }
               />
             )}
+            {isFolderTarget && (
+              <MenuRow
+                icon={
+                  <Palette
+                    size={14}
+                    className="text-amber-500 dark:text-amber-400"
+                  />
+                }
+                label="Folder Color"
+                hasSubmenu
+                isSubmenuOpen={activeSubmenu === "folder-color"}
+                onMouseEnter={(e) => openSubmenuFor("folder-color", e)}
+                onMouseLeave={scheduleSubmenuClose}
+                onClick={() => {}}
+              />
+            )}
 
             <MenuRow
               icon={<ClipboardCopy size={14} />}
@@ -851,6 +968,105 @@ export function ContextMenu() {
               onMouseEnter={clearSubmenuImmediately}
               onClick={() =>
                 runAndClose(() => createNewFile("New Document", "md"))
+              }
+            />
+          </>
+        ) : targetGroup ? (
+          <>
+            <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-semibold tracking-wide text-neutral-400 uppercase dark:text-neutral-500">
+              {targetGroup.label} ({targetGroup.count})
+            </div>
+            <MenuRow
+              icon={
+                targetGroup.collapsed ? (
+                  <ChevronDown size={14} className="text-[#0067c0] dark:text-[#60cdff]" />
+                ) : (
+                  <ChevronRight size={14} className="text-[#0067c0] dark:text-[#60cdff]" />
+                )
+              }
+              label={targetGroup.collapsed ? "Expand Group" : "Collapse Group"}
+              bold
+              onMouseEnter={clearSubmenuImmediately}
+              onClick={() =>
+                runAndClose(() => toggleGroupCollapsed(targetGroup.id))
+              }
+            />
+            <MenuRow
+              icon={
+                activePane.focusedGroupId === targetGroup.id ? (
+                  <Minimize2 size={14} className="text-[#0067c0] dark:text-[#60cdff]" />
+                ) : (
+                  <Maximize2 size={14} className="text-[#0067c0] dark:text-[#60cdff]" />
+                )
+              }
+              label={
+                activePane.focusedGroupId === targetGroup.id
+                  ? "Show All Groups"
+                  : "Focus Group (Details)"
+              }
+              onMouseEnter={clearSubmenuImmediately}
+              onClick={() =>
+                runAndClose(() =>
+                  setFocusedGroup(
+                    activePane.focusedGroupId === targetGroup.id
+                      ? null
+                      : targetGroup.id,
+                    paneId,
+                    { preferDetails: true }
+                  )
+                )
+              }
+            />
+            <MenuRow
+              icon={<FolderOpen size={14} />}
+              label="Expand Only This Group"
+              onMouseEnter={clearSubmenuImmediately}
+              onClick={() =>
+                runAndClose(() => expandOnlyGroup(targetGroup.id))
+              }
+            />
+            {viewMode !== "details" && (
+              <MenuRow
+                icon={<LayoutList size={14} />}
+                label="View as Details List"
+                checked={groupViewOverrides[targetGroup.id] === "details"}
+                onMouseEnter={clearSubmenuImmediately}
+                onClick={() =>
+                  runAndClose(() =>
+                    setGroupViewOverride(
+                      targetGroup.id,
+                      groupViewOverrides[targetGroup.id] === "details"
+                        ? null
+                        : "details"
+                    )
+                  )
+                }
+              />
+            )}
+
+            <MenuDivider />
+
+            <MenuRow
+              icon={<ChevronsUpDown size={14} />}
+              label="Expand All Groups"
+              onMouseEnter={clearSubmenuImmediately}
+              onClick={() => runAndClose(expandAllGroups)}
+            />
+            <MenuRow
+              icon={<ChevronsDownUp size={14} />}
+              label="Collapse All Groups"
+              onMouseEnter={clearSubmenuImmediately}
+              onClick={() => runAndClose(() => collapseAllGroups())}
+            />
+
+            <MenuDivider />
+
+            <MenuRow
+              icon={<CheckSquare size={14} />}
+              label="Select All in Group"
+              onMouseEnter={clearSubmenuImmediately}
+              onClick={() =>
+                runAndClose(() => toggleSelectGroup(targetGroup.id, paneId))
               }
             />
           </>
@@ -1037,6 +1253,148 @@ export function ContextMenu() {
         )}
       </div>
 
+      {/* Floating Submenu for Folder Color */}
+      {targetEntry && !isInZip && isFolderTarget && activeSubmenu === "folder-color" && (
+        <div
+          ref={submenuRef}
+          role="menu"
+          onContextMenu={(e) => e.preventDefault()}
+          onMouseEnter={cancelSubmenuClose}
+          onMouseLeave={scheduleSubmenuClose}
+          style={{ left: submenuPosition.left, top: submenuPosition.top }}
+          className="fixed z-50 min-w-[184px] rounded-[8px] border border-black/[0.1] bg-white/95 p-1.5 shadow-[0_10px_30px_rgba(0,0,0,0.2)] backdrop-blur-xl select-none dark:border-white/[0.12] dark:bg-[#2b2b2b]/95 dark:shadow-[0_12px_36px_rgba(0,0,0,0.52)]"
+        >
+          <div className="px-2 pt-0.5 pb-1 text-[10.5px] font-semibold tracking-wide text-neutral-400 uppercase dark:text-neutral-500">
+            Folder Color
+          </div>
+          {(() => {
+            const currentColor = getFolderColor(targetEntry.path) ?? "amber";
+            return FOLDER_COLORS.map((color) => {
+              const isSelected = currentColor === color.id;
+              return (
+                <button
+                  key={color.id}
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() => {
+                      const targets =
+                        activePane.selectedPaths.length > 0 &&
+                        activePane.selectedPaths.includes(targetEntry.path)
+                          ? activePane.selectedPaths
+                          : [targetEntry.path];
+                      for (const p of targets) {
+                        setFolderColor(p, color.id);
+                      }
+                      window.dispatchEvent(
+                        new CustomEvent("mxplore:folder-colors-changed")
+                      );
+                    })
+                  }
+                  className="flex h-[28px] w-full items-center gap-2.5 rounded-[5px] px-2 text-left text-[12.5px] text-[#1f1f1f] transition-colors hover:bg-black/[0.06] dark:text-[#f0f0f0] dark:hover:bg-white/[0.08]"
+                >
+                  <span
+                    className="h-3.5 w-3.5 shrink-0 rounded-full border border-black/15 dark:border-white/20"
+                    style={{ backgroundColor: color.swatch }}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{color.label}</span>
+                  {isSelected && (
+                    <Check
+                      size={13}
+                      className="shrink-0 text-[#0067c0] dark:text-[#60cdff]"
+                    />
+                  )}
+                </button>
+              );
+            });
+          })()}
+        </div>
+      )}
+
+      {/* Floating Submenu for Open With */}
+      {targetEntry && !isInZip && !isFolderTarget && activeSubmenu === "open-with" && (
+        <div
+          ref={submenuRef}
+          role="menu"
+          onContextMenu={(e) => e.preventDefault()}
+          onMouseEnter={cancelSubmenuClose}
+          onMouseLeave={scheduleSubmenuClose}
+          style={{ left: submenuPosition.left, top: submenuPosition.top }}
+          className="fixed z-50 max-h-[340px] min-w-[224px] max-w-[280px] overflow-y-auto rounded-[8px] border border-black/[0.1] bg-white/95 p-1 shadow-[0_10px_30px_rgba(0,0,0,0.2)] backdrop-blur-xl select-none dark:border-white/[0.12] dark:bg-[#2b2b2b]/95 dark:shadow-[0_12px_36px_rgba(0,0,0,0.52)]"
+        >
+          <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-semibold tracking-wide text-neutral-400 uppercase dark:text-neutral-500">
+            Applications
+          </div>
+          {isLoadingOpenWithApps ? (
+            <div className="flex items-center gap-2 px-2.5 py-2 text-[12px] text-neutral-500 dark:text-neutral-400">
+              <Loader2 size={13} className="animate-spin" />
+              <span>Loading apps...</span>
+            </div>
+          ) : openWithApps.length === 0 ? (
+            <div className="px-2.5 py-1.5 text-[12px] text-neutral-400 dark:text-neutral-500">
+              No suggested apps found
+            </div>
+          ) : (
+            openWithApps.map((app) => (
+              <button
+                key={app.path}
+                type="button"
+                title={app.path}
+                onClick={() =>
+                  runAndClose(async () => {
+                    try {
+                      await tauriApi.openItemWithApp(targetEntry.path, app.path);
+                    } catch (err) {
+                      showToast(
+                        `Failed to open with ${app.name}: ${String(err)}`,
+                        "error"
+                      );
+                    }
+                  })
+                }
+                className="flex h-[30px] w-full items-center gap-2.5 rounded-[5px] px-2.5 text-left text-[12.5px] text-[#1f1f1f] transition-colors hover:bg-black/[0.06] dark:text-[#f0f0f0] dark:hover:bg-white/[0.08]"
+              >
+                <span className="flex w-4 shrink-0 items-center justify-center">
+                  <AppWindow
+                    size={14}
+                    className={
+                      app.is_default
+                        ? "text-[#0067c0] dark:text-[#60cdff]"
+                        : "text-neutral-500 dark:text-neutral-400"
+                    }
+                  />
+                </span>
+                <span className="min-w-0 flex-1 truncate">{app.name}</span>
+                {app.is_default && (
+                  <span className="shrink-0 rounded bg-[#0067c0]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#0067c0] dark:bg-[#60cdff]/15 dark:text-[#60cdff]">
+                    Default
+                  </span>
+                )}
+              </button>
+            ))
+          )}
+          <MenuDivider />
+          <MenuRow
+            icon={
+              <FolderSearch
+                size={14}
+                className="text-[#0067c0] dark:text-[#60cdff]"
+              />
+            }
+            label="Choose another app..."
+            bold
+            onClick={() =>
+              runAndClose(async () => {
+                try {
+                  await tauriApi.chooseAppAndOpen(targetEntry.path);
+                } catch (err) {
+                  showToast(`Open with failed: ${String(err)}`, "error");
+                }
+              })
+            }
+          />
+        </div>
+      )}
+
       {/* Floating Submenu for Copy To / Move To */}
       {targetEntry && (activeSubmenu === "copy" || activeSubmenu === "move") && (
         <div
@@ -1134,7 +1492,7 @@ export function ContextMenu() {
       )}
 
       {/* Floating Submenu for Background View Options */}
-      {!targetEntry && activeSubmenu === "view" && (
+      {!targetEntry && !targetGroup && activeSubmenu === "view" && (
         <div
           ref={submenuRef}
           role="menu"
@@ -1153,6 +1511,37 @@ export function ContextMenu() {
               onClick={() => runAndClose(() => setViewMode(item.mode))}
             />
           ))}
+          <MenuDivider />
+          <div className="px-2.5 pt-0.5 pb-0.5 text-[10.5px] font-semibold tracking-wide text-neutral-400 uppercase dark:text-neutral-500">
+            Group by
+          </div>
+          <MenuRow
+            icon={<LayoutList size={14} />}
+            label="Type (Windows)"
+            checked={groupBy === "type"}
+            onClick={() => runAndClose(() => setGroupBy("type"))}
+          />
+          <MenuRow
+            icon={<List size={14} />}
+            label="None"
+            checked={groupBy === "none"}
+            onClick={() => runAndClose(() => setGroupBy("none"))}
+          />
+          {groupBy === "type" && (
+            <>
+              <MenuDivider />
+              <MenuRow
+                icon={<ChevronsDownUp size={14} />}
+                label="Collapse all groups"
+                onClick={() => runAndClose(() => collapseAllGroups())}
+              />
+              <MenuRow
+                icon={<ChevronsUpDown size={14} />}
+                label="Expand all groups"
+                onClick={() => runAndClose(expandAllGroups)}
+              />
+            </>
+          )}
         </div>
       )}
     </>

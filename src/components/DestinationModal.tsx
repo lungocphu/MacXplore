@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  Cloud,
   Columns2,
   Download,
   FileText,
@@ -17,9 +16,11 @@ import {
   Loader2,
   Monitor,
   Network,
+  Usb,
   X,
 } from "lucide-react";
 import { tauriApi, type FileEntry } from "../lib/tauriApi";
+import { CloudDriveIcon } from "./FileIcon";
 import { getPathTitle, joinPath, normalizePath } from "../lib/format";
 import {
   useActivePane,
@@ -179,6 +180,7 @@ export function DestinationModal() {
   const destinationModal = useExplorerStore((s) => s.destinationModal);
   const specialPaths = useExplorerStore((s) => s.specialPaths);
   const networkDrives = useExplorerStore((s) => s.networkDrives);
+  const externalDrives = useExplorerStore((s) => s.externalDrives);
   const recentDestinations = useExplorerStore((s) => s.recentDestinations);
   const dualPane = useExplorerStore((s) => s.dualPane);
   const activePane = useActivePane();
@@ -320,7 +322,22 @@ export function DestinationModal() {
       items.push({
         label: drive.name,
         path: drive.path,
-        icon: <Cloud size={13} className="text-sky-500 dark:text-sky-400" />,
+        icon: (
+          <CloudDriveIcon
+            provider={drive.provider}
+            name={drive.name}
+            size={13}
+          />
+        ),
+      });
+    }
+    for (const drive of externalDrives) {
+      items.push({
+        label: `${drive.name} (USB)`,
+        path: drive.path,
+        icon: (
+          <Usb size={13} className="text-orange-600 dark:text-orange-400" />
+        ),
       });
     }
     for (const drive of networkDrives) {
@@ -337,6 +354,7 @@ export function DestinationModal() {
     otherPane.title,
     activePane.currentPath,
     specialPaths,
+    externalDrives,
     networkDrives,
   ]);
 
@@ -580,9 +598,27 @@ export function DestinationModal() {
               onSelect={setDestPath}
               refreshVersions={refreshVersions}
               icon={
-                <Cloud
+                <CloudDriveIcon
+                  provider={drive.provider}
+                  name={drive.name}
                   size={15}
-                  className="shrink-0 text-sky-500 dark:text-sky-400"
+                />
+              }
+            />
+          ))}
+
+          {externalDrives.map((drive) => (
+            <ModalTreeNode
+              key={drive.path}
+              name={`${drive.name} (${drive.filesystem})`}
+              path={drive.path}
+              selectedPath={normalizedSelected}
+              onSelect={setDestPath}
+              refreshVersions={refreshVersions}
+              icon={
+                <Usb
+                  size={15}
+                  className="shrink-0 text-orange-600 dark:text-orange-400"
                 />
               }
             />

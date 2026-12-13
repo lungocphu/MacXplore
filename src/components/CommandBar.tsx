@@ -3,6 +3,8 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
   ClipboardPaste,
   Columns2,
   Compass,
@@ -77,6 +79,7 @@ export function CommandBar() {
   const activePaneData = useActivePane();
   const clipboard = useExplorerStore((s) => s.clipboard);
   const viewMode = useExplorerStore((s) => s.viewMode);
+  const groupBy = useExplorerStore((s) => s.groupBy);
   const showHidden = useExplorerStore((s) => s.showHidden);
   const showCheckboxes = useExplorerStore((s) => s.showCheckboxes);
   const dualPane = useExplorerStore((s) => s.dualPane);
@@ -95,6 +98,13 @@ export function CommandBar() {
   const undoLastAction = useExplorerStore((s) => s.undoLastAction);
   const redoLastAction = useExplorerStore((s) => s.redoLastAction);
   const setViewMode = useExplorerStore((s) => s.setViewMode);
+  const setGroupBy = useExplorerStore((s) => s.setGroupBy);
+  const groupViewOverrides = useExplorerStore((s) => s.groupViewOverrides);
+  const collapseAllGroups = useExplorerStore((s) => s.collapseAllGroups);
+  const expandAllGroups = useExplorerStore((s) => s.expandAllGroups);
+  const clearGroupViewOverrides = useExplorerStore(
+    (s) => s.clearGroupViewOverrides
+  );
   const toggleShowHidden = useExplorerStore((s) => s.toggleShowHidden);
   const toggleShowCheckboxes = useExplorerStore((s) => s.toggleShowCheckboxes);
   const toggleDualPane = useExplorerStore((s) => s.toggleDualPane);
@@ -439,6 +449,103 @@ export function CommandBar() {
                   </button>
                 );
               })}
+
+              <div className="my-1 h-[1px] bg-black/[0.08] dark:bg-white/[0.08]" />
+
+              <div className="px-2.5 pt-0.5 pb-0.5 text-[10.5px] font-semibold tracking-wide text-neutral-400 uppercase dark:text-neutral-500">
+                Group by
+              </div>
+
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={groupBy === "type"}
+                onClick={() => {
+                  setGroupBy("type");
+                  setViewMenuOpen(false);
+                }}
+                className={`flex h-[32px] w-full items-center gap-2.5 rounded-[5px] px-2.5 text-left text-[12.5px] transition-colors ${
+                  groupBy === "type"
+                    ? "bg-[#0067c0]/10 font-medium text-[#0067c0] dark:bg-[#60cdff]/14 dark:text-[#60cdff]"
+                    : "text-[#1f1f1f] hover:bg-black/[0.06] dark:text-[#f0f0f0] dark:hover:bg-white/[0.08]"
+                }`}
+              >
+                <span className="min-w-0 flex-1 pl-6">Type (Windows)</span>
+                {groupBy === "type" && (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#0067c0] dark:bg-[#60cdff]" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={groupBy === "none"}
+                onClick={() => {
+                  setGroupBy("none");
+                  setViewMenuOpen(false);
+                }}
+                className={`flex h-[32px] w-full items-center gap-2.5 rounded-[5px] px-2.5 text-left text-[12.5px] transition-colors ${
+                  groupBy === "none"
+                    ? "bg-[#0067c0]/10 font-medium text-[#0067c0] dark:bg-[#60cdff]/14 dark:text-[#60cdff]"
+                    : "text-[#1f1f1f] hover:bg-black/[0.06] dark:text-[#f0f0f0] dark:hover:bg-white/[0.08]"
+                }`}
+              >
+                <span className="min-w-0 flex-1 pl-6">None</span>
+                {groupBy === "none" && (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#0067c0] dark:bg-[#60cdff]" />
+                )}
+              </button>
+
+              {groupBy === "type" && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      collapseAllGroups();
+                      setViewMenuOpen(false);
+                    }}
+                    className="flex h-[32px] w-full items-center gap-2.5 rounded-[5px] px-2.5 text-left text-[12.5px] text-[#1f1f1f] transition-colors hover:bg-black/[0.06] dark:text-[#f0f0f0] dark:hover:bg-white/[0.08]"
+                  >
+                    <span className="flex w-4 shrink-0 items-center justify-center">
+                      <ChevronsDownUp size={14} strokeWidth={1.8} />
+                    </span>
+                    <span className="min-w-0 flex-1">Collapse all groups</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      expandAllGroups();
+                      setViewMenuOpen(false);
+                    }}
+                    className="flex h-[32px] w-full items-center gap-2.5 rounded-[5px] px-2.5 text-left text-[12.5px] text-[#1f1f1f] transition-colors hover:bg-black/[0.06] dark:text-[#f0f0f0] dark:hover:bg-white/[0.08]"
+                  >
+                    <span className="flex w-4 shrink-0 items-center justify-center">
+                      <ChevronsUpDown size={14} strokeWidth={1.8} />
+                    </span>
+                    <span className="min-w-0 flex-1">Expand all groups</span>
+                  </button>
+                  {Object.keys(groupViewOverrides).length > 0 && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        clearGroupViewOverrides();
+                        setViewMenuOpen(false);
+                      }}
+                      className="flex h-[32px] w-full items-center gap-2.5 rounded-[5px] px-2.5 text-left text-[12.5px] text-[#0067c0] transition-colors hover:bg-[#0067c0]/10 dark:text-[#60cdff] dark:hover:bg-[#60cdff]/14"
+                    >
+                      <span className="flex w-4 shrink-0 items-center justify-center">
+                        <LayoutList size={14} strokeWidth={1.8} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        Reset per-group layouts
+                      </span>
+                    </button>
+                  )}
+                </>
+              )}
 
               <div className="my-1 h-[1px] bg-black/[0.08] dark:bg-white/[0.08]" />
 

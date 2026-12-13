@@ -4,6 +4,7 @@ import {
   tauriApi,
   type ConnectNetworkResult,
   type DownloadCompletedEvent,
+  type ExternalDrive,
   type FileEntry,
   type MacOsIntegrationStatus,
   type NetworkDrive,
@@ -11,23 +12,54 @@ import {
   type SpecialPaths,
 } from "../lib/tauriApi";
 import {
+  ALL_FILE_GROUP_IDS,
   generateUniqueName,
+  getFileGroup,
+  getGroupedEntries,
+  getInteractiveEntries,
   getParentPath,
   getPathTitle,
-  getVisibleEntries,
   isZipFileEntry,
   isZipVirtualPath,
   joinPath,
   normalizePath,
   splitZipVirtualPath,
+  type FileGroupId,
 } from "../lib/format";
 
 export type ViewMode = "details" | "list" | "medium-icons" | "large-icons";
+export type GroupByMode = "none" | "type";
 export type PaneId = "left" | "right";
 export type ClipboardAction = "copy" | "cut" | null;
 export type SortField = "name" | "modified" | "type" | "size";
 export type SortDirection = "asc" | "desc";
 export type TransferMode = "copy" | "move";
+export type DetailsColumnKey = "name" | "modified" | "type" | "size";
+
+export interface DetailsColumnWidths {
+  /** Explicit pixel width for Name column, or null to auto-fill remaining pane width. */
+  name: number | null;
+  modified: number;
+  type: number;
+  size: number;
+}
+
+export const DEFAULT_DETAILS_COLUMN_WIDTHS: DetailsColumnWidths = {
+  name: null,
+  modified: 150,
+  type: 144,
+  size: 92,
+};
+
+export const DETAILS_COLUMN_LIMITS: Record<
+  DetailsColumnKey,
+  { min: number; max: number }
+> = {
+  name: { min: 120, max: 1200 },
+  modified: { min: 76, max: 320 },
+  type: { min: 64, max: 320 },
+  size: { min: 56, max: 240 },
+};
 
 export interface TabItem {
   id: string;
@@ -53,6 +85,7 @@ export interface PaneState {
   spotlightScopeDir: string;
   spotlightResults: FileEntry[];
   isSearching: boolean;
+  focusedGroupId: FileGroupId | null;
 }
 
 export interface ResolvedPaneState extends PaneState {
@@ -66,11 +99,19 @@ export interface ClipboardState {
   action: ClipboardAction;
 }
 
+export interface ContextMenuGroupTarget {
+  id: FileGroupId;
+  label: string;
+  count: number;
+  collapsed: boolean;
+}
+
 export interface ContextMenuState {
   x: number;
   y: number;
   targetEntry: FileEntry | null;
   paneId: PaneId;
+  targetGroup?: ContextMenuGroupTarget | null;
 }
 
 export interface DestinationModalState {
@@ -122,9 +163,13 @@ export type UndoRecord =
 const RECENT_DESTINATIONS_STORAGE_KEY = "macxplore.recentDestinations";
 const RECENT_LAN_SERVERS_STORAGE_KEY = "macxplore.recentLanAddresses";
 const VIEW_MODE_STORAGE_KEY = "macxplore.viewMode";
+const GROUP_BY_STORAGE_KEY = "macxplore.groupBy";
 const SHOW_CHECKBOXES_STORAGE_KEY = "macxplore.showCheckboxes";
 const DUAL_PANE_SPLIT_STORAGE_KEY = "macxplore.dualPaneSplitRatio";
+const DETAILS_COLUMNS_STORAGE_KEY = "macxplore.detailsColumnWidths";
 const DOWNLOAD_NOTIFICATIONS_STORAGE_KEY = "macxplore.downloadNotifications";
+const COLLAPSED_GROUPS_STORAGE_KEY = "macxplore.collapsedGroups";
+const GROUP_VIEW_OVERRIDES_STORAGE_KEY = "macxplore.groupViewOverrides";
 const MAX_RECENT_DESTINATIONS = 5;
 const MAX_RECENT_LAN_ADDRESSES = 8;
 const MAX_UNDO_HISTORY = 50;
@@ -216,6 +261,19 @@ export function findNetworkDriveForPath(
   return null;
 }
 
+export function findExternalDriveForPath(
+  path: string,
+  drives: ExternalDrive[]
+): ExternalDrive | null {
+  if (!path || drives.length === 0) return null;
+  for (const drive of drives) {
+    if (path === drive.path || path.startsWith(`${drive.path}/`)) {
+      return drive;
+    }
+  }
+  return null;
+}
+
 function loadViewMode(): ViewMode {
   try {
     const raw = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
@@ -231,6 +289,94 @@ function loadViewMode(): ViewMode {
 function saveViewMode(mode: ViewMode) {
   try {
     window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
+function loadGroupBy(): GroupByMode {
+  try {
+    const raw = window.localStorage.getItem(GROUP_BY_STORAGE_KEY);
+    if (raw === "none" || raw === "type") {
+      return raw;
+    }
+  } catch {
+    // Ignore storage read failures
+  }
+  return "type";
+}
+
+function saveGroupBy(mode: GroupByMode) {
+  try {
+    window.localStorage.setItem(GROUP_BY_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
+const VALID_GROUP_IDS: ReadonlySet<string> = new Set(ALL_FILE_GROUP_IDS);
+
+function loadCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, boolean> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (VALID_GROUP_IDS.has(key) && val === true) {
+        result[key] = true;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveCollapsedGroups(map: Record<string, boolean>) {
+  try {
+    window.localStorage.setItem(
+      COLLAPSED_GROUPS_STORAGE_KEY,
+      JSON.stringify(map)
+    );
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
+function loadGroupViewOverrides(): Partial<Record<FileGroupId, ViewMode>> {
+  try {
+    const raw = window.localStorage.getItem(GROUP_VIEW_OVERRIDES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Partial<Record<FileGroupId, ViewMode>> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (
+        VALID_GROUP_IDS.has(key) &&
+        typeof val === "string" &&
+        VALID_VIEW_MODES.has(val as ViewMode)
+      ) {
+        result[key as FileGroupId] = val as ViewMode;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveGroupViewOverrides(map: Partial<Record<FileGroupId, ViewMode>>) {
+  try {
+    window.localStorage.setItem(
+      GROUP_VIEW_OVERRIDES_STORAGE_KEY,
+      JSON.stringify(map)
+    );
   } catch {
     // Ignore storage write failures
   }
@@ -275,6 +421,49 @@ function saveSplitRatio(ratio: number) {
   }
 }
 
+function clampColumnWidth(column: DetailsColumnKey, width: number): number {
+  const { min, max } = DETAILS_COLUMN_LIMITS[column];
+  return Math.round(Math.min(max, Math.max(min, width)));
+}
+
+function loadDetailsColumnWidths(): DetailsColumnWidths {
+  try {
+    const raw = window.localStorage.getItem(DETAILS_COLUMNS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_DETAILS_COLUMN_WIDTHS };
+    const parsed = JSON.parse(raw) as Partial<DetailsColumnWidths>;
+    const name =
+      typeof parsed.name === "number" && Number.isFinite(parsed.name)
+        ? clampColumnWidth("name", parsed.name)
+        : null;
+    const modified =
+      typeof parsed.modified === "number" && Number.isFinite(parsed.modified)
+        ? clampColumnWidth("modified", parsed.modified)
+        : DEFAULT_DETAILS_COLUMN_WIDTHS.modified;
+    const type =
+      typeof parsed.type === "number" && Number.isFinite(parsed.type)
+        ? clampColumnWidth("type", parsed.type)
+        : DEFAULT_DETAILS_COLUMN_WIDTHS.type;
+    const size =
+      typeof parsed.size === "number" && Number.isFinite(parsed.size)
+        ? clampColumnWidth("size", parsed.size)
+        : DEFAULT_DETAILS_COLUMN_WIDTHS.size;
+    return { name, modified, type, size };
+  } catch {
+    return { ...DEFAULT_DETAILS_COLUMN_WIDTHS };
+  }
+}
+
+function saveDetailsColumnWidths(widths: DetailsColumnWidths) {
+  try {
+    window.localStorage.setItem(
+      DETAILS_COLUMNS_STORAGE_KEY,
+      JSON.stringify(widths)
+    );
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
 function loadDownloadNotificationsEnabled(): boolean {
   try {
     const raw = window.localStorage.getItem(DOWNLOAD_NOTIFICATIONS_STORAGE_KEY);
@@ -295,6 +484,25 @@ function saveDownloadNotificationsEnabled(enabled: boolean) {
   }
 }
 
+function areFileEntryListsEqual(a: FileEntry[], b: FileEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.path !== y.path ||
+      x.name !== y.name ||
+      x.is_dir !== y.is_dir ||
+      x.size !== y.size ||
+      x.modified_timestamp !== y.modified_timestamp ||
+      x.is_hidden !== y.is_hidden
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function createEmptyPaneState(initialPath = ""): PaneState {
   const normalized = initialPath ? normalizePath(initialPath) : "";
   return {
@@ -312,6 +520,7 @@ function createEmptyPaneState(initialPath = ""): PaneState {
     spotlightScopeDir: "",
     spotlightResults: [],
     isSearching: false,
+    focusedGroupId: null,
   };
 }
 
@@ -322,6 +531,7 @@ export interface ExplorerStore {
   viewMode: ViewMode;
   showHidden: boolean;
   showCheckboxes: boolean;
+  detailsColumnWidths: DetailsColumnWidths;
 
   // Dual Pane state
   dualPane: boolean;
@@ -338,6 +548,10 @@ export interface ExplorerStore {
   searchQuery: string;
   sortField: SortField;
   sortDirection: SortDirection;
+  groupBy: GroupByMode;
+  collapsedGroups: Record<string, boolean>;
+  groupViewOverrides: Partial<Record<FileGroupId, ViewMode>>;
+  focusedGroupId: FileGroupId | null;
   lastSelectedPath: string | null;
 
   // Inline rename, Context Menu, Destination Modal, Recent Destinations, Toast
@@ -354,6 +568,10 @@ export interface ExplorerStore {
   networkModalOpen: boolean;
   networkModalInitialAddress: string;
   recentLanAddresses: string[];
+
+  // USB / External Drives state
+  externalDrives: ExternalDrive[];
+  isLoadingExternalDrives: boolean;
 
   // ZIP archive extraction state
   isExtractingZip: boolean;
@@ -386,11 +604,15 @@ export interface ExplorerStore {
   loadDirectory: (
     path: string,
     targetTabId?: string,
-    paneId?: PaneId
+    paneId?: PaneId,
+    options?: { silent?: boolean }
   ) => Promise<void>;
-  refresh: (paneId?: PaneId) => Promise<void>;
-  refreshAllPanes: () => Promise<void>;
-  refreshPathIfOpen: (path: string) => Promise<void>;
+  refresh: (paneId?: PaneId, options?: { silent?: boolean }) => Promise<void>;
+  refreshAllPanes: (options?: { silent?: boolean }) => Promise<void>;
+  refreshPathIfOpen: (
+    path: string,
+    options?: { silent?: boolean }
+  ) => Promise<void>;
 
   // Dual Pane actions
   toggleDualPane: () => void;
@@ -465,6 +687,14 @@ export interface ExplorerStore {
   ) => Promise<ConnectNetworkResult | null>;
   disconnectLanDrive: (mountPath: string) => Promise<boolean>;
 
+  // USB / External Drive actions
+  setExternalDrives: (
+    drives: ExternalDrive[],
+    options?: { notifyChanges?: boolean }
+  ) => void;
+  refreshExternalDrives: () => Promise<ExternalDrive[]>;
+  ejectExternalDrive: (mountPath: string) => Promise<boolean>;
+
   // Phase 4: macOS native integrations
   quicklookSelected: (path?: string) => Promise<void>;
   revealInFinder: (path?: string) => Promise<void>;
@@ -496,7 +726,8 @@ export interface ExplorerStore {
     x: number,
     y: number,
     targetEntry: FileEntry | null,
-    paneId?: PaneId
+    paneId?: PaneId,
+    targetGroup?: ContextMenuGroupTarget | null
   ) => void;
   closeContextMenu: () => void;
   showToast: (text: string, type?: "info" | "error", canUndo?: boolean) => void;
@@ -510,8 +741,27 @@ export interface ExplorerStore {
   toggleShowHidden: () => void;
   setShowCheckboxes: (show: boolean) => void;
   toggleShowCheckboxes: () => void;
+  setDetailsColumnWidth: (
+    column: DetailsColumnKey,
+    width: number | null
+  ) => void;
+  setDetailsColumnWidths: (widths: DetailsColumnWidths) => void;
+  resetDetailsColumnWidths: () => void;
   setSearchQuery: (query: string, paneId?: PaneId) => void;
   setSort: (field: SortField) => void;
+  setGroupBy: (mode: GroupByMode) => void;
+  toggleGroupCollapsed: (groupId: string) => void;
+  collapseAllGroups: (groupIds?: readonly string[]) => void;
+  expandAllGroups: () => void;
+  expandOnlyGroup: (groupId: FileGroupId) => void;
+  setGroupViewOverride: (groupId: FileGroupId, mode: ViewMode | null) => void;
+  clearGroupViewOverrides: () => void;
+  setFocusedGroup: (
+    groupId: FileGroupId | null,
+    paneId?: PaneId,
+    options?: { preferDetails?: boolean }
+  ) => void;
+  toggleSelectGroup: (groupId: FileGroupId, paneId?: PaneId) => void;
 }
 
 let tabCounter = 1;
@@ -563,6 +813,7 @@ export function getPaneSnapshot(
       spotlightScopeDir: rp.spotlightScopeDir,
       spotlightResults: rp.spotlightResults,
       isSearching: rp.isSearching,
+      focusedGroupId: rp.focusedGroupId,
     };
   }
 
@@ -585,6 +836,7 @@ export function getPaneSnapshot(
     spotlightScopeDir: state.spotlightScopeDir,
     spotlightResults: state.spotlightResults,
     isSearching: state.isSearching,
+    focusedGroupId: state.focusedGroupId,
   };
 }
 
@@ -612,6 +864,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   viewMode: loadViewMode(),
   showHidden: false,
   showCheckboxes: loadShowCheckboxes(),
+  detailsColumnWidths: loadDetailsColumnWidths(),
 
   dualPane: false,
   activePane: "left",
@@ -626,6 +879,10 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   searchQuery: "",
   sortField: "name",
   sortDirection: "asc",
+  groupBy: loadGroupBy(),
+  collapsedGroups: loadCollapsedGroups(),
+  groupViewOverrides: loadGroupViewOverrides(),
+  focusedGroupId: null,
   lastSelectedPath: null,
 
   renamingPath: null,
@@ -640,6 +897,9 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   networkModalOpen: false,
   networkModalInitialAddress: "",
   recentLanAddresses: loadRecentLanAddresses(),
+
+  externalDrives: [],
+  isLoadingExternalDrives: false,
 
   isExtractingZip: false,
 
@@ -673,6 +933,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       set({
         specialPaths,
         networkDrives: specialPaths.network_drives ?? [],
+        externalDrives: specialPaths.external_drives ?? [],
         tabs: [firstTab],
         activeTabId: firstTab.id,
         activePane: "left",
@@ -687,23 +948,27 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   loadDirectory: async (
     path: string,
     targetTabId?: string,
-    paneId?: PaneId
+    paneId?: PaneId,
+    options?: { silent?: boolean }
   ) => {
     const resolvedPane: PaneId = paneId ?? (targetTabId ? "left" : get().activePane);
+    const silent = options?.silent === true;
     const requestId = ++fetchRequestCounters[resolvedPane];
     const { showHidden, activeTabId } = get();
     const expectedTabId = targetTabId ?? activeTabId;
 
-    if (resolvedPane === "right") {
-      set((state) => ({
-        rightPane: {
-          ...state.rightPane,
-          isLoading: true,
-          error: null,
-        },
-      }));
-    } else {
-      set({ isLoading: true, error: null });
+    if (!silent) {
+      if (resolvedPane === "right") {
+        set((state) => ({
+          rightPane: {
+            ...state.rightPane,
+            isLoading: true,
+            error: null,
+          },
+        }));
+      } else {
+        set({ isLoading: true, error: null });
+      }
     }
 
     try {
@@ -713,13 +978,33 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       }
 
       if (resolvedPane === "right") {
-        if (get().rightPane.currentPath !== path) {
+        const curr = get();
+        if (curr.rightPane.currentPath !== path) {
           return;
         }
+        if (
+          silent &&
+          curr.rightPane.error === null &&
+          areFileEntryListsEqual(curr.rightPane.entries, entries)
+        ) {
+          return;
+        }
+        const entryPaths = new Set(entries.map((e) => e.path));
+        const isRenamingRight = curr.renamingPaneId === "right" && curr.renamingPath !== null;
+        const nextSelected = isRenamingRight
+          ? curr.rightPane.selectedPaths
+          : curr.rightPane.selectedPaths.filter((p) => entryPaths.has(p));
+
         set((state) => ({
           rightPane: {
             ...state.rightPane,
             entries,
+            selectedPaths: nextSelected,
+            lastSelectedPath:
+              state.rightPane.lastSelectedPath &&
+              entryPaths.has(state.rightPane.lastSelectedPath)
+                ? state.rightPane.lastSelectedPath
+                : nextSelected[nextSelected.length - 1] ?? null,
             isLoading: false,
             error: null,
           },
@@ -729,18 +1014,47 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
           },
         }));
       } else {
-        if (get().activeTabId !== expectedTabId) {
+        const curr = get();
+        if (curr.activeTabId !== expectedTabId) {
           return;
         }
-        set((state) => ({
-          entries,
-          entriesByPath: {
-            ...state.entriesByPath,
-            [path]: entries,
-          },
-          isLoading: false,
-          error: null,
-        }));
+        if (
+          silent &&
+          curr.error === null &&
+          areFileEntryListsEqual(curr.entries, entries)
+        ) {
+          return;
+        }
+        const entryPaths = new Set(entries.map((e) => e.path));
+        const isRenamingLeft = curr.renamingPaneId === "left" && curr.renamingPath !== null;
+
+        set((state) => {
+          const activeTab = selectActiveTab(state);
+          const nextSelected = isRenamingLeft
+            ? activeTab.selectedPaths
+            : activeTab.selectedPaths.filter((p) => entryPaths.has(p));
+          const selectionChanged =
+            nextSelected.length !== activeTab.selectedPaths.length;
+
+          return {
+            entries,
+            tabs: selectionChanged
+              ? state.tabs.map((t) =>
+                  t.id === activeTab.id ? { ...t, selectedPaths: nextSelected } : t
+                )
+              : state.tabs,
+            lastSelectedPath:
+              state.lastSelectedPath && entryPaths.has(state.lastSelectedPath)
+                ? state.lastSelectedPath
+                : nextSelected[nextSelected.length - 1] ?? null,
+            entriesByPath: {
+              ...state.entriesByPath,
+              [path]: entries,
+            },
+            isLoading: false,
+            error: null,
+          };
+        });
       }
     } catch (err) {
       if (requestId !== fetchRequestCounters[resolvedPane]) {
@@ -772,30 +1086,35 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     }
   },
 
-  refresh: async (paneId?: PaneId) => {
+  refresh: async (paneId?: PaneId, options?: { silent?: boolean }) => {
     const state = get();
     const targetPane: PaneId = paneId ?? (state.dualPane ? state.activePane : "left");
     const pane = getPaneSnapshot(state, targetPane);
 
     if (pane.spotlightActive && pane.spotlightQuery.trim()) {
-      await state.runSpotlightSearch(pane.spotlightQuery, targetPane);
+      if (!options?.silent) {
+        await state.runSpotlightSearch(pane.spotlightQuery, targetPane);
+      }
       return;
     }
 
     if (!pane.currentPath) return;
-    await state.loadDirectory(pane.currentPath, pane.tabId, targetPane);
+    await state.loadDirectory(pane.currentPath, pane.tabId, targetPane, options);
   },
 
-  refreshAllPanes: async () => {
+  refreshAllPanes: async (options?: { silent?: boolean }) => {
     const state = get();
-    const tasks: Array<Promise<void>> = [state.refresh("left")];
+    const tasks: Array<Promise<void>> = [state.refresh("left", options)];
     if (state.dualPane) {
-      tasks.push(state.refresh("right"));
+      tasks.push(state.refresh("right", options));
     }
     await Promise.all(tasks);
   },
 
-  refreshPathIfOpen: async (rawPath: string) => {
+  refreshPathIfOpen: async (
+    rawPath: string,
+    options?: { silent?: boolean }
+  ) => {
     const state = get();
     const normalized = normalizePath(rawPath, state.specialPaths?.home);
     const activeTab = selectActiveTab(state);
@@ -804,12 +1123,12 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
 
     // Refresh left pane if showing this path
     if (activeTab.currentPath === normalized) {
-      refreshPromises.push(state.refresh("left"));
+      refreshPromises.push(state.refresh("left", options));
     }
 
     // Refresh right pane if dual pane is active and showing this path
     if (state.dualPane && state.rightPane.currentPath === normalized) {
-      refreshPromises.push(state.refresh("right"));
+      refreshPromises.push(state.refresh("right", options));
     }
 
     if (refreshPromises.length > 0) {
@@ -919,6 +1238,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       spotlightScopeDir: "",
       spotlightResults: [],
       isSearching: false,
+      focusedGroupId: null,
       lastSelectedPath: null,
       renamingPath: null,
       renamingPaneId: null,
@@ -946,6 +1266,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
         spotlightScopeDir: "",
         spotlightResults: [],
         isSearching: false,
+        focusedGroupId: null,
         lastSelectedPath: null,
         renamingPath: null,
         renamingPaneId: null,
@@ -973,6 +1294,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       spotlightScopeDir: "",
       spotlightResults: [],
       isSearching: false,
+      focusedGroupId: null,
       lastSelectedPath: null,
       renamingPath: null,
       renamingPaneId: null,
@@ -1001,6 +1323,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       spotlightScopeDir: "",
       spotlightResults: [],
       isSearching: false,
+      focusedGroupId: null,
       lastSelectedPath: null,
       renamingPath: null,
       renamingPaneId: null,
@@ -1078,6 +1401,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
           spotlightScopeDir: "",
           spotlightResults: [],
           isSearching: false,
+          focusedGroupId: null,
         },
         renamingPath: null,
         renamingPaneId: null,
@@ -1136,6 +1460,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       spotlightScopeDir: "",
       spotlightResults: [],
       isSearching: false,
+      focusedGroupId: null,
       lastSelectedPath: null,
       renamingPath: null,
       renamingPaneId: null,
@@ -1170,6 +1495,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
           spotlightScopeDir: "",
           spotlightResults: [],
           isSearching: false,
+          focusedGroupId: null,
         },
         renamingPath: null,
         renamingPaneId: null,
@@ -1209,6 +1535,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       spotlightScopeDir: "",
       spotlightResults: [],
       isSearching: false,
+      focusedGroupId: null,
       lastSelectedPath: null,
       renamingPath: null,
       renamingPaneId: null,
@@ -1243,6 +1570,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
           spotlightScopeDir: "",
           spotlightResults: [],
           isSearching: false,
+          focusedGroupId: null,
         },
         renamingPath: null,
         renamingPaneId: null,
@@ -1287,6 +1615,7 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       spotlightScopeDir: "",
       spotlightResults: [],
       isSearching: false,
+      focusedGroupId: null,
       lastSelectedPath: null,
       renamingPath: null,
       renamingPaneId: null,
@@ -1361,19 +1690,18 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     const targetPane: PaneId =
       paneId ?? (state.dualPane ? state.activePane : "left");
     const pane = getPaneSnapshot(state, targetPane);
-    const visible = pane.spotlightActive
-      ? getVisibleEntries(
-          pane.spotlightResults,
-          "",
-          state.sortField,
-          state.sortDirection
-        )
-      : getVisibleEntries(
-          pane.entries,
-          pane.searchQuery,
-          state.sortField,
-          state.sortDirection
-        );
+    const isSearchActive =
+      pane.spotlightActive || pane.searchQuery.trim().length > 0;
+    const visible = getInteractiveEntries(
+      pane.spotlightActive ? pane.spotlightResults : pane.entries,
+      pane.spotlightActive ? "" : pane.searchQuery,
+      state.sortField,
+      state.sortDirection,
+      state.groupBy,
+      state.collapsedGroups,
+      pane.focusedGroupId,
+      isSearchActive
+    );
     const allPaths = visible.map((e) => e.path);
     state.setSelectedPaths(allPaths, allPaths[0] ?? null, targetPane);
   },
@@ -1383,19 +1711,18 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     const targetPane: PaneId =
       paneId ?? (state.dualPane ? state.activePane : "left");
     const pane = getPaneSnapshot(state, targetPane);
-    const visible = pane.spotlightActive
-      ? getVisibleEntries(
-          pane.spotlightResults,
-          "",
-          state.sortField,
-          state.sortDirection
-        )
-      : getVisibleEntries(
-          pane.entries,
-          pane.searchQuery,
-          state.sortField,
-          state.sortDirection
-        );
+    const isSearchActive =
+      pane.spotlightActive || pane.searchQuery.trim().length > 0;
+    const visible = getInteractiveEntries(
+      pane.spotlightActive ? pane.spotlightResults : pane.entries,
+      pane.spotlightActive ? "" : pane.searchQuery,
+      state.sortField,
+      state.sortDirection,
+      state.groupBy,
+      state.collapsedGroups,
+      pane.focusedGroupId,
+      isSearchActive
+    );
 
     if (visible.length === 0) {
       state.clearSelection(targetPane);
@@ -1845,6 +2172,18 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
         path: created.path,
       });
       await state.refreshPathIfOpen(pane.currentPath);
+      if (state.groupBy === "type") {
+        const curr = get();
+        if (curr.collapsedGroups.folders) {
+          const nextCollapsed = { ...curr.collapsedGroups, folders: false };
+          saveCollapsedGroups(nextCollapsed);
+          set({ collapsedGroups: nextCollapsed });
+        }
+        const targetSnap = getPaneSnapshot(get(), pane.paneId);
+        if (targetSnap.focusedGroupId && targetSnap.focusedGroupId !== "folders") {
+          get().setFocusedGroup(null, pane.paneId);
+        }
+      }
       state.setSelectedPaths([created.path], created.path, pane.paneId);
       set({
         renamingPath: created.path,
@@ -1878,6 +2217,19 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
         path: created.path,
       });
       await state.refreshPathIfOpen(pane.currentPath);
+      if (state.groupBy === "type") {
+        const groupId = getFileGroup(created).id;
+        const curr = get();
+        if (curr.collapsedGroups[groupId]) {
+          const nextCollapsed = { ...curr.collapsedGroups, [groupId]: false };
+          saveCollapsedGroups(nextCollapsed);
+          set({ collapsedGroups: nextCollapsed });
+        }
+        const targetSnap = getPaneSnapshot(get(), pane.paneId);
+        if (targetSnap.focusedGroupId && targetSnap.focusedGroupId !== groupId) {
+          get().setFocusedGroup(null, pane.paneId);
+        }
+      }
       state.setSelectedPaths([created.path], created.path, pane.paneId);
       set({
         renamingPath: created.path,
@@ -2092,6 +2444,102 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
       return true;
     } catch (err) {
       state.showToast(`Disconnect failed: ${String(err)}`, "error");
+      return false;
+    }
+  },
+
+  setExternalDrives: (
+    drives: ExternalDrive[],
+    options?: { notifyChanges?: boolean }
+  ) => {
+    const prev = get().externalDrives;
+    const prevByPath = new Map(prev.map((d) => [d.path, d]));
+    const nextPaths = new Set(drives.map((d) => d.path));
+
+    const added = drives.filter((d) => !prevByPath.has(d.path));
+    const removed = prev.filter((d) => !nextPaths.has(d.path));
+
+    set((state) => ({
+      externalDrives: drives,
+      specialPaths: state.specialPaths
+        ? { ...state.specialPaths, external_drives: drives }
+        : state.specialPaths,
+    }));
+
+    const state = get();
+    const homeFallback = state.specialPaths?.home ?? "/";
+    for (const gone of removed) {
+      const leftTab = selectActiveTab(state);
+      if (
+        leftTab.currentPath === gone.path ||
+        leftTab.currentPath.startsWith(`${gone.path}/`)
+      ) {
+        state.navigateTo(homeFallback, "left");
+      }
+      if (
+        state.dualPane &&
+        (state.rightPane.currentPath === gone.path ||
+          state.rightPane.currentPath.startsWith(`${gone.path}/`))
+      ) {
+        state.navigateTo(homeFallback, "right");
+      }
+    }
+
+    if (options?.notifyChanges) {
+      if (added.length === 1) {
+        state.showToast(`USB drive "${added[0].name}" connected`, "info");
+      } else if (added.length > 1) {
+        state.showToast(`${added.length} USB drives connected`, "info");
+      } else if (removed.length === 1) {
+        state.showToast(`USB drive "${removed[0].name}" removed`, "info");
+      }
+    }
+  },
+
+  refreshExternalDrives: async () => {
+    set({ isLoadingExternalDrives: true });
+    try {
+      const drives = await tauriApi.getExternalDrives();
+      get().setExternalDrives(drives, { notifyChanges: false });
+      set({ isLoadingExternalDrives: false });
+      return drives;
+    } catch {
+      set({ isLoadingExternalDrives: false });
+      return get().externalDrives;
+    }
+  },
+
+  ejectExternalDrive: async (mountPath: string) => {
+    const state = get();
+    const drive = state.externalDrives.find((d) => d.path === mountPath);
+    const homeFallback = state.specialPaths?.home ?? "/";
+
+    // Navigate away first if any visible pane is currently inside the USB drive being ejected
+    const leftTab = selectActiveTab(state);
+    if (
+      leftTab.currentPath === mountPath ||
+      leftTab.currentPath.startsWith(`${mountPath}/`)
+    ) {
+      state.navigateTo(homeFallback, "left");
+    }
+    if (
+      state.dualPane &&
+      (state.rightPane.currentPath === mountPath ||
+        state.rightPane.currentPath.startsWith(`${mountPath}/`))
+    ) {
+      state.navigateTo(homeFallback, "right");
+    }
+
+    try {
+      await tauriApi.ejectExternalDrive(mountPath);
+      await state.refreshExternalDrives();
+      state.showToast(
+        `Safely ejected "${drive?.name ?? getPathTitle(mountPath)}"`,
+        "info"
+      );
+      return true;
+    } catch (err) {
+      state.showToast(`Eject failed: ${String(err)}`, "error");
       return false;
     }
   },
@@ -2760,14 +3208,21 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     x: number,
     y: number,
     targetEntry: FileEntry | null,
-    paneId?: PaneId
+    paneId?: PaneId,
+    targetGroup?: ContextMenuGroupTarget | null
   ) => {
     const state = get();
     const resolvedPane: PaneId =
       paneId ?? (state.dualPane ? state.activePane : "left");
     set({
       activePane: state.dualPane ? resolvedPane : "left",
-      contextMenu: { x, y, targetEntry, paneId: resolvedPane },
+      contextMenu: {
+        x,
+        y,
+        targetEntry,
+        paneId: resolvedPane,
+        targetGroup: targetGroup ?? null,
+      },
     });
   },
 
@@ -2881,6 +3336,46 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     }
   },
 
+  setDetailsColumnWidth: (
+    column: DetailsColumnKey,
+    width: number | null
+  ) => {
+    set((state) => {
+      const next: DetailsColumnWidths =
+        column === "name"
+          ? {
+              ...state.detailsColumnWidths,
+              name: width === null ? null : clampColumnWidth("name", width),
+            }
+          : {
+              ...state.detailsColumnWidths,
+              [column]: clampColumnWidth(
+                column,
+                width ?? DEFAULT_DETAILS_COLUMN_WIDTHS[column]
+              ),
+            };
+      saveDetailsColumnWidths(next);
+      return { detailsColumnWidths: next };
+    });
+  },
+
+  setDetailsColumnWidths: (widths: DetailsColumnWidths) => {
+    const clamped: DetailsColumnWidths = {
+      name: widths.name === null ? null : clampColumnWidth("name", widths.name),
+      modified: clampColumnWidth("modified", widths.modified),
+      type: clampColumnWidth("type", widths.type),
+      size: clampColumnWidth("size", widths.size),
+    };
+    saveDetailsColumnWidths(clamped);
+    set({ detailsColumnWidths: clamped });
+  },
+
+  resetDetailsColumnWidths: () => {
+    const defaults = { ...DEFAULT_DETAILS_COLUMN_WIDTHS };
+    saveDetailsColumnWidths(defaults);
+    set({ detailsColumnWidths: defaults });
+  },
+
   setSort: (field: SortField) => {
     set((state) => {
       if (state.sortField === field) {
@@ -2893,6 +3388,179 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
         sortDirection: "asc",
       };
     });
+  },
+
+  setGroupBy: (mode: GroupByMode) => {
+    saveGroupBy(mode);
+    set((state) => ({
+      groupBy: mode,
+      focusedGroupId: mode === "none" ? null : state.focusedGroupId,
+      rightPane:
+        mode === "none"
+          ? { ...state.rightPane, focusedGroupId: null }
+          : state.rightPane,
+    }));
+  },
+
+  toggleGroupCollapsed: (groupId: string) => {
+    set((state) => {
+      const next = {
+        ...state.collapsedGroups,
+        [groupId]: !state.collapsedGroups[groupId],
+      };
+      saveCollapsedGroups(next);
+      return { collapsedGroups: next };
+    });
+  },
+
+  collapseAllGroups: (groupIds?: readonly string[]) => {
+    const ids = groupIds ?? ALL_FILE_GROUP_IDS;
+    const next: Record<string, boolean> = { ...get().collapsedGroups };
+    for (const id of ids) {
+      next[id] = true;
+    }
+    saveCollapsedGroups(next);
+    set((state) => ({
+      collapsedGroups: next,
+      focusedGroupId: null,
+      rightPane: {
+        ...state.rightPane,
+        focusedGroupId: null,
+      },
+    }));
+  },
+
+  expandAllGroups: () => {
+    saveCollapsedGroups({});
+    set({ collapsedGroups: {} });
+  },
+
+  expandOnlyGroup: (groupId: FileGroupId) => {
+    const next: Record<string, boolean> = {};
+    for (const id of ALL_FILE_GROUP_IDS) {
+      if (id !== groupId) {
+        next[id] = true;
+      }
+    }
+    saveCollapsedGroups(next);
+    set((state) => ({
+      collapsedGroups: next,
+      focusedGroupId: null,
+      rightPane: {
+        ...state.rightPane,
+        focusedGroupId: null,
+      },
+    }));
+  },
+
+  setGroupViewOverride: (groupId: FileGroupId, mode: ViewMode | null) => {
+    set((state) => {
+      const nextOverrides: Partial<Record<FileGroupId, ViewMode>> = {
+        ...state.groupViewOverrides,
+      };
+      if (mode === null) {
+        delete nextOverrides[groupId];
+      } else {
+        nextOverrides[groupId] = mode;
+      }
+      saveGroupViewOverrides(nextOverrides);
+
+      let nextCollapsed = state.collapsedGroups;
+      if (mode !== null && state.collapsedGroups[groupId]) {
+        nextCollapsed = { ...state.collapsedGroups, [groupId]: false };
+        saveCollapsedGroups(nextCollapsed);
+      }
+
+      return {
+        groupViewOverrides: nextOverrides,
+        collapsedGroups: nextCollapsed,
+      };
+    });
+  },
+
+  clearGroupViewOverrides: () => {
+    saveGroupViewOverrides({});
+    set({ groupViewOverrides: {} });
+  },
+
+  setFocusedGroup: (
+    groupId: FileGroupId | null,
+    paneId?: PaneId,
+    options?: { preferDetails?: boolean }
+  ) => {
+    const state = get();
+    const targetPane: PaneId =
+      paneId ?? (state.dualPane ? state.activePane : "left");
+
+    set((curr) => {
+      let nextCollapsed = curr.collapsedGroups;
+      let nextOverrides = curr.groupViewOverrides;
+
+      if (groupId !== null) {
+        if (curr.collapsedGroups[groupId]) {
+          nextCollapsed = { ...curr.collapsedGroups, [groupId]: false };
+          saveCollapsedGroups(nextCollapsed);
+        }
+        if (options?.preferDetails && curr.viewMode !== "details") {
+          nextOverrides = {
+            ...curr.groupViewOverrides,
+            [groupId]: "details",
+          };
+          saveGroupViewOverrides(nextOverrides);
+        }
+      }
+
+      if (targetPane === "right") {
+        return {
+          collapsedGroups: nextCollapsed,
+          groupViewOverrides: nextOverrides,
+          rightPane: {
+            ...curr.rightPane,
+            focusedGroupId: groupId,
+          },
+        };
+      }
+
+      return {
+        collapsedGroups: nextCollapsed,
+        groupViewOverrides: nextOverrides,
+        focusedGroupId: groupId,
+      };
+    });
+  },
+
+  toggleSelectGroup: (groupId: FileGroupId, paneId?: PaneId) => {
+    const state = get();
+    const targetPane: PaneId =
+      paneId ?? (state.dualPane ? state.activePane : "left");
+    const pane = getPaneSnapshot(state, targetPane);
+    const source = pane.spotlightActive ? pane.spotlightResults : pane.entries;
+    const query = pane.spotlightActive ? "" : pane.searchQuery;
+    const groups = getGroupedEntries(
+      source,
+      query,
+      state.sortField,
+      state.sortDirection
+    );
+    const targetGroup = groups.find((g) => g.id === groupId);
+    if (!targetGroup || targetGroup.entries.length === 0) return;
+
+    const groupPaths = targetGroup.entries.map((e) => e.path);
+    const groupPathSet = new Set(groupPaths);
+    const selectedSet = new Set(pane.selectedPaths);
+    const allInGroupSelected = groupPaths.every((p) => selectedSet.has(p));
+
+    if (allInGroupSelected) {
+      const remaining = pane.selectedPaths.filter((p) => !groupPathSet.has(p));
+      state.setSelectedPaths(
+        remaining,
+        remaining[0] ?? null,
+        targetPane
+      );
+    } else {
+      const merged = Array.from(new Set([...pane.selectedPaths, ...groupPaths]));
+      state.setSelectedPaths(merged, groupPaths[0] ?? null, targetPane);
+    }
   },
 
   openIntegrationModal: () => {
@@ -2933,11 +3601,27 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
   revealTargetInPane: async (target: RevealTarget, paneId?: PaneId) => {
     const state = get();
     const targetPane: PaneId =
-      paneId ?? (state.dualPane ? state.activePane : "left");
-    const home = state.specialPaths?.home;
+      paneId ??
+      (target.target_pane === "right"
+        ? "right"
+        : target.target_pane === "left"
+          ? "left"
+          : state.dualPane
+            ? state.activePane
+            : "left");
+
+    if (targetPane === "right" && !state.dualPane) {
+      state.setDualPane(true);
+    }
+    if (targetPane === "right") {
+      get().setActivePane("right");
+    }
+
+    const latest = get();
+    const home = latest.specialPaths?.home;
     const normalizedDir = normalizePath(target.directory, home);
 
-    state.navigateTo(normalizedDir, targetPane);
+    latest.navigateTo(normalizedDir, targetPane);
 
     const afterNav = get();
     const tabId =
@@ -2962,6 +3646,20 @@ export const useExplorerStore = create<ExplorerStore>((set, get) => ({
     }
 
     if (found) {
+      const foundEntry = snap.entries.find((e) => e.path === selectPath);
+      if (foundEntry && get().groupBy === "type") {
+        const groupId = getFileGroup(foundEntry).id;
+        const curr = get();
+        if (curr.collapsedGroups[groupId]) {
+          const nextCollapsed = { ...curr.collapsedGroups, [groupId]: false };
+          saveCollapsedGroups(nextCollapsed);
+          set({ collapsedGroups: nextCollapsed });
+        }
+        const targetSnap = getPaneSnapshot(get(), targetPane);
+        if (targetSnap.focusedGroupId && targetSnap.focusedGroupId !== groupId) {
+          get().setFocusedGroup(null, targetPane);
+        }
+      }
       get().setSelectedPaths([selectPath], selectPath, targetPane);
     }
   },
